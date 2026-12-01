@@ -1,0 +1,4 @@
+奶蛙图片和图标取自本地 Naiwa-main 包。原项目由 yugh6（抖音：握石竹）制作和发布。
+原项目 https://github.com/yugh6/Naiwa
+素材随附 PolyForm Noncommercial License 1.0.0，见 LICENCE.txt。
+原作者要求分享时注明作者与项目，短视频公开发布前联系作者取得许可。
