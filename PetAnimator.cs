@@ -1,187 +1,205 @@
 using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
-using System.Drawing.Imaging;
-using System.Runtime.InteropServices;
 
 namespace DDtop
 {
-    // All landmark coordinates use the original 288 x 368 Naiwa canvas.
+    // Original volumetric rig. Units are shared by joints, skin volumes and the projected mouth.
     internal sealed class PetAnimator : IDisposable
     {
-        private readonly Bitmap[] jaws = new Bitmap[9];
-        private readonly Bitmap blink;
-        private readonly Bitmap surface;
-        private readonly Bitmap[] luminousJaws = new Bitmap[9];
-        private readonly Bitmap luminousBlink;
+        private readonly RigRaster view;
+        private RigBasis torso,head;
+        private RigVec root,skull;
+        private double squash,bodyWidth;
+        internal PointF Mouth { get; private set; }
+        internal PointF Hand { get; private set; }
+        internal PetAnimator(Size size) { view=new RigRaster(size); }
 
-        public PetAnimator(Bitmap idle, Bitmap closedEyes, Size size)
+        private static double Clamp(double x) { return Math.Max(0,Math.Min(1,x)); }
+        private static double Smooth(double t) { t=Clamp(t);return t*t*(3-2*t); }
+        private static double Ramp(double t,double a,double b) { return Smooth((t-a)/(b-a)); }
+        private static double Pulse(double t,double start,double peak,double end)
+        { return t<=peak ? Ramp(t,start,peak) : 1-Ramp(t,peak,end); }
+        private RigVec Body(double x,double y,double z) { return root+torso.Map(x*bodyWidth,y*squash,z); }
+        private RigVec Face(double x,double y,double z) { return skull+head.Map(x,y,z); }
+        private void BodyBall(double x,double y,double z,double rx,double ry,double rz,RigFinish material)
+        { view.Ball(Body(x,y,z),torso,rx*bodyWidth,ry*squash,rz,material); }
+
+        internal Bitmap Render(string action,double phase,double lookX,double lookY,double seconds,
+                               bool hasFile=false,double speech=0)
         {
-            surface = new Bitmap(size.Width, size.Height, PixelFormat.Format32bppPArgb);
-            blink = new Bitmap(closedEyes);
-            luminousBlink = BellyWindow(blink);
-            for (int i = 0; i < jaws.Length; i++)
+            if(double.IsNaN(phase)||double.IsInfinity(phase)) phase=0;
+            double p=Clamp(phase), look=Math.Min(1,Math.Sqrt(lookX*lookX+lookY*lookY));
+            double ax=look>.01 ? lookX/Math.Max(look,.01) : -.8;
+            double ay=look>.01 ? lookY/Math.Max(look,.01) : -.23;
+            double d=Math.Sqrt(ax*ax+ay*ay);
+            if(d>1){ax/=d;ay/=d;}
+            bool grab=action=="reach", watching=action=="look", eat=action=="swallow", eject=action=="spit",
+                wave=action=="wave",running=action=="run",pat=action=="pat";
+            double stretch=grab ? Smooth(p) : eat ? 1-Ramp(p,.03,.60) :
+                eject ? Pulse(p,.07,.30,.81)*.66 : 0;
+            double alert=grab ? 1 : watching ? Smooth(p) : eat ? 1-Ramp(p,.15,.80) :
+                eject ? Pulse(p,0,.20,.85) : 0;
+            double gulp=eat ? Math.Sin((p-.20)*Math.PI*6)*Pulse(p,.20,.43,.98) : 0;
+            double mouth=grab ? .17+.83*Ramp(p,.10,.82) : watching ? .17*p : eat ? 1-Ramp(p,.08,.46) :
+                eject ? Pulse(p,.03,.26,.76) : (wave?.24:0);
+            mouth=Math.Max(mouth,Clamp(speech)*.56);
+            double step=2*Math.PI*(running ? p : seconds/1.5);
+            double stride=running ? Math.Sin(step) : 0;
+            double breath=Math.Sin(seconds*2.1);
+            double facing=Math.Max(-1,Math.Min(1,lookX));
+            double yaw=(-.52+look*.27+facing*.43)*(1-alert)+ax*1.06*alert;
+            double torsoYaw=-.43+facing*(.23+.25*alert);
+            if(wave) yaw*=.63;
+            if(running) { torsoYaw=.93*(lookX>=0?1:-1);yaw=torsoYaw*1.04; }
+            double pitch=(.11+.44*alert)*lookY-.025;
+            // In the upward reach the hips crouch and the gaze tilts back before the neck uncoils.
+            double high=Math.Max(0,-ay)*stretch;
+            double sideLean=ay>.35 ? (ax<0?-1:1)*(1-Math.Abs(ax))*ay*.78 : 0;
+            double bounce=running ? -Math.Abs(Math.Cos(step))*4.8 : breath*.68;
+            squash=1-.45*high-.10*Math.Abs(gulp);
+            bodyWidth=1+.13*high+.14*Math.Max(0,gulp);
+            root=new RigVec(-(ax+sideLean)*stretch*28,(1-squash)*51+bounce+6,0);
+            torso=RigBasis.FromAngles(torsoYaw,.02,(-stride*.065+ax*stretch*.08));
+            head=RigBasis.FromAngles(yaw,pitch,-ax*stretch*.09+(wave?.075*Math.Sin(seconds*8):0));
+            RigVec nape=Body(0,-13,-2);
+            skull=Body(0,-36,6)+new RigVec((ax+sideLean)*stretch*82,ay*stretch*(ay<0?69:75)+gulp*5,stretch*12);
+            // Leave both eye crowns visible at the top of this transparent host window.
+            skull.Y=Math.Max(-52,Math.Min(52,skull.Y));
+            skull.X=Math.Max(-53,Math.Min(53,skull.X));
+            double jawRadius=23.5+mouth*5.5;
+            view.Clear();
+            view.FloorShadow(root.X,77,27,running?.72:1);
+            view.Gape=mouth;
+            view.DocGlow=eat ? Ramp(p,.40,.72) : hasFile ? .86+.12*Math.Sin(seconds*3) :
+                eject ? 1-Ramp(p,.10,.33) : 0;
+            view.EyeX=.17*facing;
+            view.EyeY=.22*Math.Max(-1,Math.Min(1,lookY))-.035;
+
+            for(int side=-1;side<=1;side+=2) Leg(side,stride);
+            view.Bone(nape,skull+head.Map(0,6,-12),21+gulp*2,21,RigFinish.Skin);
+            if(eat && p>.16 && p<.63)
             {
-                jaws[i] = OpenJaw(idle, i / 8f);
-                luminousJaws[i] = BellyWindow(jaws[i]);
+                double ingested=Ramp(p,.16,.63);
+                RigVec food=skull*(1-ingested)+nape*ingested+new RigVec(0,3,4);
+                double width=14+4*Math.Sin(ingested*Math.PI);
+                view.Ball(food,head,width,width*.77,width,RigFinish.Skin);
+            }
+            BodyBall(0,15,0,39,45,34,RigFinish.Body);
+            // The jaw is a broad volume whose lips separate vertically around a recessed oral surface.
+            double blinkT=seconds%4.6;
+            double openness=1-(1-alert)*Pulse(blinkT,.10,.19,.30)*.96;
+            for(int side=-1;side<=1;side+=2)
+            {
+                double bulge=1+.22*alert;
+                var socket=Face(side*17.3,-14.7,3.8);
+                view.Ball(socket,head,11.7*bulge,12.6*bulge,12.3,RigFinish.Skin);
+                var eye=Face(side*17.7,-14.9,9.2);
+                var eyeFrame=RigBasis.FromAngles(.60*yaw+side*.11,pitch*.60,-ax*stretch*.09);
+                view.Ball(eye,eyeFrame,10.8*bulge,11.7*bulge*openness,11.6,RigFinish.Eye);
+            }
+            view.Ball(skull,head,33,jawRadius,25,RigFinish.Face);
+            // Far arm/near arm occlusion follows the same z-buffer as the face and belly.
+            for(int side=-1;side<=1;side+=2) Arm(side,stride,wave,pat,stretch,seconds,ax,ay);
+
+            double centerV=.245+.10*mouth;
+            var lips=Face(0,centerV*jawRadius,25*Math.Sqrt(1-centerV*centerV));
+            Mouth=view.Project(lips);
+            if(eat && p<.33)
+            {
+                double travel=Ramp(p,.01,.33);
+                RigVec direction=new RigVec(ax,ay,.66);
+                var outside=lips+direction*19+new RigVec(0,-17,7);
+                outside.X=Math.Max(-77,Math.Min(77,outside.X));
+                outside.Y=Math.Max(-77,Math.Min(77,outside.Y));
+                var page=outside*(1-travel)+(lips-direction*9)*travel;
+                view.Page(page,1.06-.62*travel,ax*(.33-.81*travel));
+            }
+            if(grab && p>.10 && p<.76)
+            {
+                double size=Pulse(p,.10,.45,.76);
+                for(int i=0;i<2;i++)
+                {
+                    RigVec mid=skull+new RigVec(-ax*(26+i*3)-ay*(15+i*3),-ay*22+ax*(15+i*3),-7);
+                    view.Bone(mid,mid+new RigVec(-ax*(4+i*3)*size,-ay*(4+i*3)*size,0),
+                        .9*size,.9*size,RigFinish.Paper);
+                }
+            }
+            if(eject && p>.26 && p<.78)
+            {
+                double travel=Ramp(p,.26,.78);
+                for(int i=0;i<5;i++)
+                {
+                    double spread=(i-2)*1.9;
+                    var mote=lips+new RigVec(ax*(8+28*travel)-ay*spread,ay*(8+28*travel)+ax*spread-6*travel,10);
+                    double size=(1-travel)*(i%2==0?1.8:1.1);
+                    if(Math.Abs(mote.X)>85||Math.Abs(mote.Y)>85) continue;
+                    view.Ball(mote,head,size*.75,size*1.35,size,RigFinish.Star);
+                }
+            }
+            return view.Present();
+        }
+
+        private void Leg(int side,double stride)
+        {
+            double swing=side*stride;
+            var hip=Body(side*18,39,-2);
+            var knee=Body(side*22,49-Math.Max(0,swing)*6,1+swing*10);
+            var heel=Body(side*(19+3*Math.Abs(swing)),66-Math.Max(0,swing)*14,-3+swing*23);
+            view.Bone(hip,knee,12,11,RigFinish.Skin);
+            view.Bone(knee,heel,8.0,7.2,RigFinish.Skin);
+            var foot=heel+torso.Map(0,1.0,5.8);
+            view.Ball(foot,torso,8.8,4.1,12,RigFinish.Digit);
+            for(int toe=-1;toe<=1;toe++)
+            {
+                var pad=foot+torso.Map(toe*5.0,1.1,8.0-Math.Abs(toe)*1.9);
+                view.Ball(pad,torso,3.1,2.7,5.9,RigFinish.Digit);
             }
         }
 
-        // Shift the lower lip and chin using a small local warp. Uncovered rows form the mouth.
-        private static Bitmap OpenJaw(Bitmap source, float amount)
+        private void Arm(int side,double stride,bool wave,bool pat,double stretch,double time,double ax,double ay)
         {
-            Bitmap sprite = source.Clone(new Rectangle(0, 0, source.Width, source.Height), PixelFormat.Format32bppArgb);
-            if (amount == 0) return sprite;
-            Rectangle face = new Rectangle(90, 78, 48, 59);
-            BitmapData bits = sprite.LockBits(face, ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
-            try
+            var shoulder=Body(side*24,-8,3);
+            var elbow=Body(side*34,14,3);
+            var palm=Body(side*25,21,26);
+            bool raised=wave && side<0;
+            double tap=pat ? Math.Sin(time*9+side*.85) : 0;
+            if(raised)
             {
-                byte[] original = new byte[face.Width * face.Height * 4];
-                for (int y = 0; y < face.Height; y++)
-                    Marshal.Copy(IntPtr.Add(bits.Scan0, y * bits.Stride), original, y * face.Width * 4, face.Width * 4);
-                byte[] row = new byte[face.Width * 4];
-                for (int y = 0; y < face.Height; y++)
-                {
-                    int sy = y + face.Y;
-                    Buffer.BlockCopy(original, y * row.Length, row, 0, row.Length);
-                    for (int x = 0; x < face.Width; x++)
-                    {
-                        int sx = x + face.X;
-                        double hinge = Clamp((128 - sx) / 27.0);
-                        double lip = 82.4 - .055 * (sx - 101);
-                        if (sy < lip || hinge == 0) continue;
-                        double gap = 15 * amount * hinge;
-                        int target = x * 4;
-                        if (sy < lip + gap)
-                        {
-                            // The gap is open in front; the back wall and tongue follow the hinge.
-                            double inside = (sy - lip) / Math.Max(.01, gap);
-                            double left = 101.5 + 4.8 * Math.Sin(inside * Math.PI);
-                            if (sx < left) { row[target + 3] = 0; continue; }
-                            double tongue = Clamp((inside - .56) * 2.3);
-                            row[target] = (byte)(30 + tongue * 45);
-                            row[target + 1] = (byte)(30 + tongue * 59);
-                            row[target + 2] = (byte)(67 + tongue * 118);
-                            row[target + 3] = 255;
-                            continue;
-                        }
-                        double lift = gap * Clamp((137 - sy) / Math.Max(1, 137 - lip - gap));
-                        int fromY = Math.Max(0, (int)Math.Round(sy - lift) - face.Y);
-                        Buffer.BlockCopy(original, (fromY * face.Width + x) * 4, row, target, 4);
-                    }
-                    Marshal.Copy(row, 0, IntPtr.Add(bits.Scan0, y * bits.Stride), row.Length);
-                }
+                elbow=Body(side*41,-2,5);
+                palm=Body(side*(46+5*Math.Sin(time*13)),-21+3*Math.Cos(time*13),17);
             }
-            finally { sprite.UnlockBits(bits); }
-            return sprite;
-        }
-
-        private static Bitmap BellyWindow(Bitmap source)
-        {
-            Bitmap sprite = source.Clone(new Rectangle(Point.Empty, source.Size), PixelFormat.Format32bppArgb);
-            for (int y = 198; y < 267; y++)
-                for (int x = 88; x < 183; x++)
-                {
-                    double dx = (x - 135) / 47.0, dy = (y - 232) / 34.0;
-                    double mask = Clamp(1 - dx * dx - dy * dy);
-                    if (mask <= 0) continue;
-                    Color c = sprite.GetPixel(x, y);
-                    sprite.SetPixel(x, y, Color.FromArgb((int)(c.A * (1 - .53 * mask)), c));
-                }
-            return sprite;
-        }
-
-        private static double Clamp(double value) { return Math.Max(0, Math.Min(1, value)); }
-        internal Bitmap Render(double clock, bool blinking, PointF gaze, double attention,
-                               double faceRight, double jaw, bool hasFile, double swallow, double spit)
-        {
-            int frame = (int)Math.Round(Clamp(jaw) * (jaws.Length - 1));
-            bool shut = blinking && frame == 0 && attention < .1;
-            Bitmap source = hasFile ? (shut ? luminousBlink : luminousJaws[frame]) : (shut ? blink : jaws[frame]);
-            using (Graphics g = Graphics.FromImage(surface))
+            else if(pat && side==(ax<0?-1:1))
             {
-                g.Clear(Color.Transparent);
-                g.SmoothingMode = SmoothingMode.AntiAlias;
-                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                g.ScaleTransform(surface.Width / 288f, surface.Height / 368f);
-                double chew = swallow >= 0 && swallow <= 1 ? Math.Sin(swallow * Math.PI * 3) * (1 - swallow) : 0;
-                g.TranslateTransform(143, 350);
-                float turn = (float)Math.Cos(faceRight * Math.PI);
-                // Blend through a short three-quarter pose; avoid flattening the body to a line.
-                if (Math.Abs(turn) < .48f) turn = turn < 0 ? -.48f : .48f;
-                g.ScaleTransform(turn * (1f + (float)chew * .026f), 1f - (float)chew * .025f);
-                g.RotateTransform((float)(-attention * 4.5 + (spit >= 0 ? 4 * Math.Sin(spit * 2 * Math.PI) : 0)));
-                g.TranslateTransform(-143, -350);
-                g.DrawImage(source, 0, 0, 288, 368);
-                if (!shut && attention > .01) DrawGaze(g, gaze, attention, turn < 0);
-                if (hasFile)
-                {
-                    float pulse = (float)(.5 + .5 * Math.Sin(clock * 3.3));
-                    using (var halo = new GraphicsPath())
-                    {
-                        halo.AddEllipse(99, 203, 71, 55);
-                        using (var light = new PathGradientBrush(halo))
-                        {
-                            light.CenterColor = Color.FromArgb((int)(82 + pulse * 32), 255, 249, 183);
-                            light.SurroundColors = new[] { Color.Transparent };
-                            g.FillPath(light, halo);
-                        }
-                    }
-                    DrawPaper(g, 135, 230 + pulse * 2, .9f, -9, 220);
-                    Spark(g, 109, 225, 2 + pulse * 2);
-                    Spark(g, 155, 214, 4 - pulse);
-                    Spark(g, 153, 244, 1.7f + pulse);
-                }
-                if (swallow >= 0 && swallow < .68)
-                {
-                    float t = (float)(swallow / .68);
-                    float x = t < .45f ? 62 + 41 * t / .45f : 103 + 32 * (t - .45f) / .55f;
-                    float y = t < .45f ? 66 + 18 * t / .45f : 84 + 146 * (t - .45f) / .55f;
-                    DrawPaper(g, x, y, 1 - t * .45f, -26 + 48 * t, (int)(255 - 90 * t));
-                }
+                double beat=.5+.5*tap;
+                palm=root+new RigVec(side*(49+4*beat),4+13*ay+6*beat,30);
+                elbow=root+new RigVec(side*39,6+6*ay,18);
+                Hand=view.Project(palm+new RigVec(3*side,3,1));
             }
-            return surface;
-        }
-
-        private static void DrawGaze(Graphics g, PointF gaze, double amount, bool reflected)
-        {
-            // Keep the photographed iris rim; replace its inner disk and move the pupil.
-            using (var iris = new LinearGradientBrush(new Rectangle(117, 61, 13, 13),
-                Color.FromArgb(181, 204, 108), Color.FromArgb(104, 144, 75), 68))
-                g.FillEllipse(iris, 118.2f, 62.2f, 10.4f, 10.4f);
-            float x = 123.2f + (float)(gaze.X * amount * 3.1) * (reflected ? -1 : 1);
-            float y = 67.6f + (float)(gaze.Y * amount * 2.7);
-            using (var ink = new SolidBrush(Color.FromArgb(23, 31, 21))) g.FillEllipse(ink, x - 3.4f, y - 3.8f, 6.8f, 7.6f);
-            using (var shine = new SolidBrush(Color.FromArgb(235, 255, 255, 224))) g.FillEllipse(shine, x - 1.7f, y - 2.6f, 1.7f, 1.7f);
-        }
-        private static void DrawPaper(Graphics g, float x, float y, float scale, float angle, int alpha)
-        {
-            var state = g.Save();
-            g.TranslateTransform(x, y);
-            g.RotateTransform(angle);
-            g.ScaleTransform(scale, scale);
-            PointF[] leaf = { new PointF(-10,-13), new PointF(4,-13), new PointF(10,-7), new PointF(10,13), new PointF(-10,13) };
-            using (var fill = new SolidBrush(Color.FromArgb(alpha, 255, 249, 215)))
-            using (var line = new Pen(Color.FromArgb(alpha, 92, 133, 99), 1.5f))
+            else
             {
-                g.FillPolygon(fill, leaf); g.DrawPolygon(line, leaf);
-                g.DrawLines(line, new PointF[]{ new PointF(4,-12), new PointF(4,-7), new PointF(9,-7) });
-                g.DrawLine(line, -6,-2,5,-2); g.DrawLine(line,-6,2,4,2); g.DrawLine(line,-6,6,1,6);
+                elbow=elbow+torso.Map(0,-Math.Abs(stride)*5,-side*stride*13);
+                palm=palm+torso.Map(side*(-4*Math.Abs(tap)+3*stretch),-4*Math.Abs(tap)-4*stretch,-side*stride*21+2*stretch);
             }
-            g.Restore(state);
+            view.Bone(shoulder,elbow,7.6,8.5,RigFinish.Skin);
+            view.Bone(elbow,palm,6,6.8,RigFinish.Skin);
+            view.Ball(palm,torso,5.8,raised?5.3:4.9,4.4,RigFinish.Digit);
+            for(int finger=-1;finger<=1;finger++)
+            {
+                RigVec a,b;
+                if(raised)
+                {
+                    a=palm+torso.Map(finger*2.3,-2,2);
+                    b=a+torso.Map(finger*2.6,-5.8+Math.Abs(finger)*1.3,1);
+                }
+                else
+                {
+                    a=palm+torso.Map(-side*2.1,finger*2.2,2.2);
+                    b=a+torso.Map(-side*(4.7-Math.Abs(finger)),finger*.8,2.1);
+                }
+                view.Bone(a,b,1.35,1.55,RigFinish.Digit);
+                view.Ball(b,torso,1.9,1.55,1.6,RigFinish.Digit);
+            }
         }
-        private static void Spark(Graphics g, float x, float y, float radius)
-        {
-            using (var gold = new SolidBrush(Color.FromArgb(245, 255, 251, 203)))
-                g.FillPolygon(gold, new PointF[] { new PointF(x,y-radius*1.4f),new PointF(x+1,y-1),new PointF(x+radius,y),
-                    new PointF(x+1,y+1),new PointF(x,y+radius*1.4f),new PointF(x-1,y+1),new PointF(x-radius,y),new PointF(x-1,y-1) });
-        }
-
-        public void Dispose()
-        {
-            foreach (var b in jaws) b.Dispose();
-            foreach (var b in luminousJaws) b.Dispose();
-            blink.Dispose(); luminousBlink.Dispose(); surface.Dispose();
-        }
+        public void Dispose() { view.Dispose(); }
     }
 }

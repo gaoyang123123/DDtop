@@ -1,5 +1,5 @@
 ﻿# Execute with Windows PowerShell 5.1 -STA on an interactive Windows desktop.
-param([string]$Executable = (Join-Path $PSScriptRoot '..\dist\DDtop-v2.exe'))
+param([string]$Executable = (Join-Path $PSScriptRoot '..\dist\DDtop-v3.exe'))
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms
 [Windows.Forms.Application]::EnableVisualStyles()
@@ -65,11 +65,46 @@ try {
     $pet.GetType().GetMethod('OnDragDrop',$private).Invoke($pet,@($drop.psobject.BaseObject))
     [Windows.Forms.Application]::DoEvents()
     Assert-True (@([Windows.Forms.Application]::OpenForms | Where-Object { $_.Text -eq '与奶娃对话' -and $_.Visible }).Count -eq 1) 'Dropping a file did not open the composer.'
+    $editor = [Windows.Forms.Application]::OpenForms | Where-Object { $_.Text -eq '与奶娃对话' } | Select-Object -First 1
+    $textField = $editor.Controls | Where-Object { $_ -is [Windows.Forms.TextBox] } | Select-Object -First 1
+    Assert-True ($null -ne $textField -and $textField.Multiline -and $textField.ScrollBars -eq 'None') 'Composer should be one wrapping input.'
+    Assert-True (@($editor.Controls | Where-Object { $_ -is [Windows.Forms.Button] }).Count -eq 0) 'Toolbar appeared in minimal composer.'
+    $before = $editor.Height
+    $textField.Text = '这一段长草稿应该自然换行并将历史消息向上顶。' * 9
+    [Windows.Forms.Application]::DoEvents()
+    Assert-True ($editor.Height -gt $before) 'Composer did not grow with a long draft.'
+    $surfaces = $pet.GetType().GetField('surfaces',$private).GetValue($pet)
+    $surfaceType = $surfaces.GetType()
+    $draft = $textField.Text * 3
+    $textField.Text = $draft
+    $textField.Select($draft.Length, 0)
+    [Windows.Forms.Application]::DoEvents()
+    $surfaceType.GetMethod('ScrollConversation',$private).Invoke($surfaces,@(120))
+    Assert-True ($surfaceType.GetField('readingDraft',$private).GetValue($surfaces)) 'Long draft did not scroll with the conversation.'
+    $surfaceType.GetMethod('ResumeEditor',$private).Invoke($surfaces,@())
+    $surfaceType.GetMethod('CloseEditor',$private).Invoke($surfaces,@())
+    $surfaceType.GetMethod('OpenEditor',$private).Invoke($surfaces,@())
+    Assert-True ($textField.Text -eq $draft) 'Collapsing the composer lost its draft.'
     Assert-True ($pet.GetType().GetField('hasDocument',$private).GetValue($pet)) 'Belly indicator not active after drop.'
     $pet.GetType().GetMethod('OnArtifact',$private).Invoke($pet,@($sample.psobject.BaseObject))
     [Windows.Forms.Application]::DoEvents()
+    $until = [DateTime]::UtcNow.AddMilliseconds(1200)
+    do { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 20 } until ([DateTime]::UtcNow -gt $until)
     Assert-True (@([Windows.Forms.Application]::OpenForms | Where-Object { $_.Text -eq '奶娃生成的文件' -and $_.Visible }).Count -eq 1) 'Output handoff not visible.'
-    'PASS: startup, chat and tasks, screenshots, hover preview, head actions, file drop, belly indicator and file card.'
+    $age = $surfaceType.GetProperty('OutputAge',$private)
+    $surfaceType.GetMethod('OfferArtifact',$private).Invoke($surfaces,@($sample.psobject.BaseObject))
+    Assert-True ($age.GetValue($surfaces,$null) -ge 1.05) 'A queued file interrupted the current card.'
+    $surfaceType.GetMethod('NextOutput',$private).Invoke($surfaces,@())
+    Assert-True ($age.GetValue($surfaces,$null) -lt 0.3) 'The next card did not restart the spit animation.'
+    $work = [Windows.Forms.Screen]::FromControl($pet).WorkingArea
+    $pet.Left = $work.Left + [int](($work.Width-$pet.Width)/2)
+    $initialX = $pet.Left
+    $request = $pet.GetType().GetMethod('RequestGesture',$private)
+    $null = $request.Invoke($pet,@('run','left')).GetAwaiter().GetResult()
+    $deadline = [DateTime]::UtcNow.AddSeconds(2)
+    do { [Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 15 } until ([DateTime]::UtcNow -gt $deadline)
+    Assert-True ($pet.Left -lt $initialX -and $pet.Left -ge $work.Left) 'Running action did not move the real pet window inside its screen.'
+    'PASS: startup, menus, capture, hover, head actions, shared draft scroll and recovery, file drop and handoff, and real desktop movement.'
 } finally {
     if ($null -ne $pet) { $pet.Dispose() }
     $env:DDTOP_DATA_DIR = $previous

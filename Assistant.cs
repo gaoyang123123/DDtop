@@ -62,6 +62,7 @@ namespace DDtop
         private readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 24 * 1024 * 1024 };
         private ApiSettings settings;
         private Memory memory;
+        private readonly CompanionMemory companion = new CompanionMemory();
         private Form chat;
         private RichTextBox transcript;
         private TextBox compose;
@@ -320,7 +321,96 @@ namespace DDtop
             transcript.ScrollToCaret();
         }
 
-        internal void EditMemory()
+        internal void EditMemory() { ShowCompanionMemory(); }
+
+        internal void ShowCompanionMemory()
+        {
+            if (Busy) { MessageBox.Show("这轮对话正在进行，结束后即可整理记忆。", "奶娃 · 搭子记忆"); return; }
+            using (var form = Window("奶娃 · 搭子记忆", 610, 550))
+            {
+                var layout = Column(form);
+                var enabled = new CheckBox { AutoSize = true, Checked = companion.Enabled, Text = "在对话中学习、使用搭子记忆，并让奶娃逐渐成长" };
+                AddRow(layout, enabled, SizeType.AutoSize, 0);
+                var tabs = new TabControl { Dock = DockStyle.Fill };
+                AddRow(layout, tabs, SizeType.Percent, 100);
+                var archive = new TabPage("记忆档案") { Padding = new Padding(6) };
+                var growth = new TabPage("奶娃的性格") { Padding = new Padding(10) };
+                tabs.TabPages.Add(archive); tabs.TabPages.Add(growth);
+                var page = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount=1 };
+                page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100)); archive.Controls.Add(page);
+                var list = new ListView { Dock=DockStyle.Fill, View=View.Details, FullRowSelect=true, MultiSelect=false, HideSelection=false };
+                list.Columns.Add("类型",88); list.Columns.Add("当前记忆",364);
+                AddRow(page,list,SizeType.Percent,100);
+                var evidence = new TextBox { ReadOnly=true, Multiline=true, Dock=DockStyle.Fill, ScrollBars=ScrollBars.Vertical };
+                AddRow(page,evidence,SizeType.Absolute,75);
+                AddRow(page,new Label{AutoSize=true,Text="修改这条记忆"},SizeType.AutoSize,0);
+                var editor = new TextBox { Dock=DockStyle.Fill, MaxLength=240 };
+                AddRow(page,editor,SizeType.AutoSize,0);
+                var actions=Row(); var save=ButtonFor("保存修改"); var forget=ButtonFor("忘记这条");
+                actions.Controls.AddRange(new Control[]{save,forget});AddRow(page,actions,SizeType.AutoSize,0);
+                var diary = new TextBox { Dock=DockStyle.Fill, Multiline=true, ReadOnly=true, BorderStyle=BorderStyle.None,
+                    ScrollBars=ScrollBars.Vertical, BackColor=form.BackColor };
+                growth.Controls.Add(diary);
+                var row=Row(); var manual=ButtonFor("手写便笺与聊天记录"); var reset=ButtonFor("清空档案及成长记录");
+                row.Controls.AddRange(new Control[]{manual,reset}); AddRow(layout,row,SizeType.AutoSize,0);
+                Action selected = delegate
+                {
+                    var item = list.SelectedItems.Count == 0 ? null : (CompanionMemory.Item)list.SelectedItems[0].Tag;
+                    editor.Enabled=save.Enabled=forget.Enabled=item!=null;
+                    editor.Text=item==null ? "" : item.Value;
+                    evidence.Text=item==null ? "选择一条记忆即可查看它的来历。" : "用户原话："+item.Evidence+"\r\n"+
+                        new DateTime(item.Updated,DateTimeKind.Utc).ToLocalTime().ToString("yyyy-MM-dd HH:mm")+
+                        " · "+(item.Edited ? "手动修改" : "来自对话")+" · 相同摘要出现 "+item.Mentions+" 次";
+                };
+                Action refresh = delegate
+                {
+                    list.Items.Clear();
+                    foreach(var item in companion.Items)
+                    {
+                        var line=new ListViewItem(CompanionMemory.Kind(item.Key));line.SubItems.Add(item.Value);
+                        line.Tag=item;list.Items.Add(line);
+                    }
+                    selected(); diary.Text=companion.GrowthText().Replace("\n","\r\n");
+                    if(list.Items.Count==0) evidence.Text=companion.LoadWarning ??
+                        "还没有长期记忆。聊到平日的习惯或偏好时，奶娃会在这里留下摘要和原话。";
+                };
+                Action<Action> change = delegate(Action action)
+                {
+                    try { action(); refresh(); }
+                    catch(Exception ex) { MessageBox.Show(form,ex.Message,"未能保存记忆"); }
+                };
+                list.SelectedIndexChanged+=delegate{selected();};
+                bool syncing=false;
+                enabled.CheckedChanged+=delegate
+                {
+                    if(syncing) return;
+                    change(delegate{companion.SetEnabled(enabled.Checked);});
+                    syncing=true; enabled.Checked=companion.Enabled; syncing=false;
+                };
+                save.Click+=delegate
+                {
+                    if(list.SelectedItems.Count==0) return;
+                    var item=(CompanionMemory.Item)list.SelectedItems[0].Tag;
+                    change(delegate{companion.Edit(item.Key,editor.Text);});
+                };
+                forget.Click+=delegate
+                {
+                    if(list.SelectedItems.Count==0) return;
+                    var item=(CompanionMemory.Item)list.SelectedItems[0].Tag;
+                    if(MessageBox.Show(form,"从长期档案删除“"+item.Value+"”？历史消息可在聊天记录中另行清空。","忘记这条",MessageBoxButtons.YesNo)==DialogResult.Yes)
+                        change(delegate{companion.Forget(item.Key);});
+                };
+                manual.Click+=delegate{ EditManualNotes(); };
+                reset.Click+=delegate
+                {
+                    if(MessageBox.Show(form,"删除所有搭子记忆和成长记录，并恢复奶娃的初始性格？手写便笺与聊天记录单独管理。","清空档案",MessageBoxButtons.YesNo)==DialogResult.Yes)
+                        change(companion.Clear);
+                };
+                refresh(); form.ShowDialog(Form.ActiveForm);
+            }
+        }
+
+        private void EditManualNotes()
         {
             if (Busy) return;
             using (var form = Window("奶娃 · 记忆便笺", 480, 340))
@@ -344,7 +434,7 @@ namespace DDtop
                     try { Write("conversation.json", edited); memory = edited; RefreshTranscript(); }
                     catch (Exception ex) { MessageBox.Show(form, ex.Message, "删除失败"); }
                 };
-                form.ShowDialog(chat);
+                form.ShowDialog(Form.ActiveForm);
             }
         }
 

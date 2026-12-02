@@ -104,7 +104,7 @@ namespace DDtop
 
         private static void Server(TcpListener listener)
         {
-            for (int turn=0;turn<13;turn++) using (var socket=listener.AcceptTcpClient()) using(var s=socket.GetStream())
+            for (int turn=0;turn<16;turn++) using (var socket=listener.AcceptTcpClient()) using(var s=socket.GetStream())
             {
                 string body = Request(s);
                 Check(body.Contains("\"reasoning_effort\":\"none\""),"Qwen 3.8 preserve_thinking off");
@@ -161,6 +161,18 @@ namespace DDtop
                         Check(body.Contains("\"tool_call_id\":\"call_summary\"") && body.Contains("周五交付验收材料"),
                             "Qwen tool result pairs with the original ID and includes the attachment text");
                         Chunk(s, new { content = "摘要：周五交付验收材料。" }, "stop"); break;
+                    case 13:
+                        Check(body.Contains("learn_memory") && body.Contains("pet_action"), "new tools advertised");
+                        Call(s, new[]{"learn_memory","pet_action"}, new[]{
+                            "{\"key\":\"preference.workflow\",\"op\":\"upsert\",\"value\":\"审稿先核实数据再决定标题\",\"evidence\":\"我审稿总是比对数据后才拟标题。\"}",
+                            "{\"action\":\"wave\"}"});
+                        break;
+                    case 14:
+                        Check(body.Contains("排队更新") && body.Contains("已接到动作"),"gesture and memory tool results");
+                        Chunk(s,new {content="收到，挥挥手！"},"stop"); break;
+                    case 15:
+                        Check(body.Contains("审稿先核实数据再决定标题"),"abstracted preference recalled after restart");
+                        Chunk(s,new {content="先核实数据。"},"stop"); break;
                     case 5:
                         Chunk(s,new {content="正在处理…"},null);
                         Check(CancelVisible.WaitOne(5000),"cancellation before EOF");Thread.Sleep(125);break;
@@ -220,9 +232,19 @@ namespace DDtop
                         agent.Files.Stage(new[]{attachment});
                         Pump(agent.SendFromPet("这个文件简要总结下"));
                         Check(agent.RecentEntries.Last().content == "摘要：周五交付验收材料。", "Qwen attachment summary");
+                        var played = new List<string>();
+                        agent.PlayGesture = (action,target) => { played.Add(action+" "+target); return Task.FromResult("已接到动作"); };
+                        Pump(agent.SendFromPet("我审稿总是比对数据后才拟标题。跟我挥挥手吧。"));
+                        Pump(agent.SendFromPet("/pet run left"));
+                        Check(played.SequenceEqual(new[]{"wave ","run left"}),"model and offline commands share the gesture port");
+                    }
+                    using(var tasks=new TaskBook()) using(var agent=new AssistantService(tasks))
+                    {
+                        Pump(agent.SendFromPet("看一下我的报告吧。"));
+                        Check(agent.RecentEntries.Last().content == "先核实数据。","model received the recalled preference");
                     }
                     mock.GetAwaiter().GetResult();
-                    Console.WriteLine("PASS streaming, indexed fragmented calls, tool loop, read/write, unshared file rejection, persistence, JSON fallback, cancellation, Qwen no-thinking requests, text-only retry, vision tool and repeated-ID attachment summary");
+                    Console.WriteLine("PASS streaming and fragmented Qwen tool calls, file operations, cancellation, text fallback, vision, attachment summary, model gestures, offline commands and abstract memory after restart.");
                     return 0;
                 }
                 catch { if(mock.IsFaulted) mock.GetAwaiter().GetResult(); throw; }

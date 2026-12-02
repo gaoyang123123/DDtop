@@ -1,10 +1,10 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -16,16 +16,21 @@ namespace DDtop
     internal sealed class PetSurfaces : IDisposable
     {
         private readonly Form owner;
+        private readonly Func<Point> mouthInClient;
         private readonly AssistantService assistant;
         private readonly Layer history, actions, output;
         private readonly Composer composer;
         private readonly Bitmap scissors, book;
         private readonly ToolTip help = new ToolTip();
+        private readonly ContextMenuStrip chatMenu = new ContextMenuStrip();
         private readonly List<Line> lines = new List<Line>();
         private readonly Line greeting = new Line("assistant", "我在呢。把文件递给我，或聊两句？");
         private readonly Queue<string> artifacts = new Queue<string>();
         private bool dirty = true, actionOpen, suppressed, disposed, editorOpen;
-        private int offset, maxOffset, pulse, actionHot = -1, artifactStep, awayTicks, editorOpening;
+        private int offset, maxOffset, pulse, actionHot = -1, awayTicks, editorOpening;
+        private bool readingDraft;
+        private readonly Stopwatch artifactClock = new Stopwatch();
+        private double flight = 1;
         private DateTime holdUntil, actionsUntil;
         private Point dragStart;
         private Rectangle inputHit, saveHit, closeHit;
@@ -35,10 +40,17 @@ namespace DDtop
         private int emerging;
         private static readonly Color Ink = Color.FromArgb(43, 62, 53);
         private static readonly Color Green = Color.FromArgb(59, 103, 80);
+        private static readonly Color Mist = Color.FromArgb(226, 246, 242);
+        private static readonly Color PetBubble = Color.FromArgb(239, 249, 245);
+        private static readonly Color UserBubble = Color.FromArgb(202, 234, 226);
+        internal bool IsEditing { get { return editorOpen; } }
+        internal double OutputAge { get { return artifact == null ? double.PositiveInfinity : artifactClock.Elapsed.TotalSeconds; } }
+        internal bool OutputLeft { get; private set; }
 
-        internal PetSurfaces(Form owner, AssistantService assistant, Action capture, Action tasks)
+        internal PetSurfaces(Form owner, AssistantService assistant, Action capture, Action tasks, Func<Point> mouthInClient = null)
         {
             this.owner = owner;
+            this.mouthInClient = mouthInClient;
             this.assistant = assistant;
             scissors = Load("FrogScissors");
             book = Load("FrogBook");
@@ -51,12 +63,24 @@ namespace DDtop
                 if (entry != null && !String.IsNullOrWhiteSpace(entry.content)) lines.Add(new Line(entry.role, entry.content));
             history.MouseDown += delegate(object s, MouseEventArgs e)
             {
+                if (e.Button == MouseButtons.Left && readingDraft) { ResumeEditor(); return; }
                 if (e.Button == MouseButtons.Left && inputHit.Contains(e.Location)) OpenEditor();
             };
             history.MouseWheel += delegate(object s, MouseEventArgs e)
             {
-                offset = Math.Max(0, Math.Min(maxOffset, offset + e.Delta / 2));
-                dirty = true;
+                ScrollConversation(e.Delta);
+            };
+            history.ContextMenuStrip = chatMenu;
+            chatMenu.Opening += delegate(object s, System.ComponentModel.CancelEventArgs e)
+            {
+                chatMenu.Items.Clear();
+                if (assistant.Busy) chatMenu.Items.Add("停止回复", null, delegate { assistant.CancelChat(); });
+                foreach (string file in assistant.Files.StagedNames)
+                {
+                    string name = file;
+                    chatMenu.Items.Add("移除附件 · " + name, null, delegate { assistant.Files.Remove(name); });
+                }
+                e.Cancel = chatMenu.Items.Count == 0;
             };
             actions.MouseMove += delegate(object s, MouseEventArgs e)
             {
@@ -77,7 +101,7 @@ namespace DDtop
             output.MouseMove += DragOutput;
             output.MouseClick += delegate(object s, MouseEventArgs e)
             {
-                if (e.Button != MouseButtons.Left || artifact == null) return;
+                if (e.Button != MouseButtons.Left || artifact == null || flight < 1) return;
                 if (closeHit.Contains(e.Location)) NextOutput();
                 else if (saveHit.Contains(e.Location)) SaveOutput();
             };
@@ -85,7 +109,19 @@ namespace DDtop
             assistant.ChatLine += ChatLine;
             assistant.BusyChanged += BusyChanged;
             assistant.Files.Changed += AttachmentsChanged;
+            owner.VisibleChanged += OwnerVisibilityChanged;
             UpdatePosition();
+        }
+
+        private void OwnerVisibilityChanged(object sender, EventArgs e)
+        {
+            if (artifact == null || disposed) return;
+            if (!owner.Visible) artifactClock.Stop();
+            else
+            {
+                suppressed = false;
+                artifactClock.Start();
+            }
         }
 
         private static Bitmap Load(string name)
@@ -114,14 +150,12 @@ namespace DDtop
         private void BusyChanged(bool busy)
         {
             if (disposed) return;
-            composer.SetBusy(busy);
             dirty = true;
         }
 
         private void AttachmentsChanged()
         {
             if (disposed) return;
-            composer.SyncFiles();
             dirty = true;
             UpdatePosition();
         }
@@ -168,11 +202,12 @@ namespace DDtop
         {
             suppressed = false;
             editorOpen = true;
+            readingDraft = false;
             editorOpening = 4;
             offset = 0;
             dirty = true;
-            composer.SyncFiles();
-            composer.SetBusy(assistant.Busy);
+            composer.Opacity = 1;
+            composer.Reflow();
             UpdatePosition();
             ShowHistory();
             if (!composer.Visible) composer.Show();
@@ -184,6 +219,8 @@ namespace DDtop
         {
             if (!editorOpen) return;
             editorOpen = false;
+            readingDraft = false;
+            offset = 0;
             composer.Hide();
             dirty = true;
             holdUntil = DateTime.UtcNow.AddSeconds(1);
@@ -194,6 +231,7 @@ namespace DDtop
         {
             suppressed = true;
             editorOpen = false;
+            readingDraft = false;
             actionOpen = false;
             holdUntil = DateTime.MinValue;
             history.Hide(); actions.Hide(); composer.Hide(); output.Hide();
@@ -208,6 +246,36 @@ namespace DDtop
             }
         }
 
+        private void ResumeEditor()
+        {
+            if (!editorOpen || !readingDraft) return;
+            readingDraft = false;
+            offset = 0;
+            composer.Opacity = 1;
+            dirty = true;
+            UpdatePosition();
+            composer.FocusInput();
+        }
+
+        private void ScrollConversation(int delta)
+        {
+            if (delta == 0) return;
+            if (editorOpen && !readingDraft && delta > 0)
+            {
+                readingDraft = true;
+                // Keep the native edit's focus, selection, undo and IME context. While browsing,
+                // the layered timeline draws the entire draft as its last message.
+                composer.Opacity = 0;
+                UpdatePosition();
+                dirty = true;
+                history.Render();
+            }
+            offset = Clamp(offset + delta / 2, 0, maxOffset);
+            if (readingDraft && offset == 0) ResumeEditor();
+            dirty = true;
+            history.Render();
+        }
+
         internal void Tick()
         {
             if (disposed || !owner.Visible || suppressed) return;
@@ -218,7 +286,7 @@ namespace DDtop
             bool crossing = history.Visible && Rectangle.Inflate(owner.Bounds, 8, 8).Contains(p);
             if (near || crossing) awayTicks = 0; else awayTicks++;
             if (editorOpening > 0) editorOpening--;
-            if (editorOpen && !composer.ContainsFocus && !composer.MenuOpen && editorOpening == 0 && awayTicks > 7) CloseEditor();
+            if (editorOpen && !composer.ContainsFocus && !chatMenu.Visible && editorOpening == 0 && awayTicks > 7) CloseEditor();
             bool show = editorOpen || assistant.Busy || DateTime.UtcNow < holdUntil || (history.Visible && awayTicks < 8);
             if (show)
             {
@@ -235,8 +303,13 @@ namespace DDtop
             }
             if (artifact != null)
             {
-                if (artifactStep < 8) { artifactStep++; UpdatePosition(); }
+                double t = (artifactClock.Elapsed.TotalSeconds - .28) / .65;
+                if (t < 0) return;
+                bool moving = flight < 1;
+                flight = Math.Min(1, t);
+                if (moving) UpdatePosition();
                 if (!output.Visible) output.Present();
+                else if (moving) output.Render();
             }
         }
 
@@ -244,8 +317,9 @@ namespace DDtop
         {
             if (disposed) return;
             Rectangle work = Screen.FromRectangle(owner.Bounds).WorkingArea;
-            Point mouth = new Point(owner.Left + owner.Width * 35 / 100, owner.Top + owner.Height * 23 / 100);
-            int totalHeight = Math.Min(232, work.Height);
+            Point mouth = mouthInClient != null ? mouthInClient() : new Point(owner.Width * 35 / 100, owner.Height * 23 / 100);
+            mouth.Offset(owner.Location);
+            int totalHeight = Math.Min(252, work.Height);
             int width = Math.Min(304, work.Width);
             bool left = mouth.X - work.Left >= width + 8 || work.Right - mouth.X < width;
             if (leftOfPet != left) dirty = true;
@@ -253,23 +327,25 @@ namespace DDtop
             int x = left ? mouth.X - width - 6 : owner.Left + owner.Width * 68 / 100 + 6;
             int bottom = mouth.Y + 16;
             bool above = mouth.Y - work.Top > totalHeight * .65;
-            int blockHeight = totalHeight + (editorOpen ? composer.Height + 2 : 0);
-            int y = above ? bottom - blockHeight : mouth.Y;
+            int y = above ? bottom - totalHeight : mouth.Y;
             x = Clamp(x, work.Left, work.Right - width);
-            y = Clamp(y, work.Top, work.Bottom - blockHeight);
+            y = Clamp(y, work.Top, work.Bottom - totalHeight);
             var oldSize = history.Size;
-            history.Bounds = new Rectangle(x, y, width, totalHeight);
+            int editorHeight = editorOpen && !readingDraft ? composer.Height + 3 : 0;
+            history.Bounds = new Rectangle(x, y, width, Math.Max(1, totalHeight - editorHeight));
             if (oldSize != history.Size) dirty = true;
-            composer.Location = new Point(x, Clamp(y + totalHeight + 2, work.Top, work.Bottom - composer.Height));
+            composer.Location = new Point(x + width - composer.Width - 4, y + totalHeight - composer.Height);
             int actionY = owner.Top + owner.Height / 9 - actions.Height;
             if (actionY < work.Top) actionY = owner.Top + owner.Height * 58 / 100;
             actions.Location = new Point(Clamp(owner.Left + (owner.Width - actions.Width) / 2, work.Left, work.Right - actions.Width),
                 Clamp(actionY, work.Top, work.Bottom - actions.Height));
-            int cardX = left ? mouth.X - output.Width - 8 : mouth.X + 10;
-            int cardY = above ? mouth.Y + 24 : mouth.Y - output.Height - 6;
-            float fraction = 1f - (float)Math.Pow(1 - artifactStep / 8f, 2);
-            output.Location = new Point(Clamp((int)(mouth.X + (cardX - mouth.X) * fraction), work.Left, work.Right - output.Width),
-                Clamp((int)(mouth.Y + (cardY - mouth.Y) * fraction), work.Top, work.Bottom - output.Height));
+            bool cardLeft = flight < 1 ? OutputLeft : left;
+            int cardX = Clamp(cardLeft ? mouth.X - output.Width - 20 : mouth.X + 18, work.Left, work.Right - output.Width);
+            int cardY = Clamp(above ? mouth.Y + 24 : mouth.Y - output.Height - 6, work.Top, work.Bottom - output.Height);
+            double travel = 1 - Math.Pow(1 - flight, 2);
+            double lift = Math.Sin(Math.PI * flight) * 44;
+            int startX = mouth.X - output.Width / 2, startY = mouth.Y - output.Height / 2;
+            output.Location = new Point((int)(startX + (cardX - startX) * travel), (int)(startY + (cardY - startY) * travel - lift));
         }
 
         private static int Clamp(int n, int low, int high) { return Math.Max(low, Math.Min(n, high)); }
@@ -286,14 +362,18 @@ namespace DDtop
         {
             artifact = artifacts.Count == 0 ? null : artifacts.Dequeue();
             if (artifact == null) { output.Hide(); return; }
-            artifactStep = 0;
             UpdatePosition();
-            if (owner.Visible && !suppressed) output.Present();
+            OutputLeft = leftOfPet;
+            flight = 0;
+            artifactClock.Restart();
+            if (!owner.Visible) artifactClock.Stop();
+            output.Hide();
+            UpdatePosition();
         }
 
         private void DragOutput(object sender, MouseEventArgs e)
         {
-            if (e.Button != MouseButtons.Left || artifact == null || saveHit.Contains(dragStart) || closeHit.Contains(dragStart)) return;
+            if (e.Button != MouseButtons.Left || artifact == null || flight < 1 || saveHit.Contains(dragStart) || closeHit.Contains(dragStart)) return;
             Size size = SystemInformation.DragSize;
             if (Math.Abs(e.X - dragStart.X) < size.Width / 2 && Math.Abs(e.Y - dragStart.Y) < size.Height / 2) return;
             DataObject data = new DataObject(DataFormats.FileDrop, new string[] { artifact });
@@ -330,6 +410,30 @@ namespace DDtop
         private void DrawOutput(Graphics g, Bitmap frame)
         {
             if (artifact == null) return;
+            if (flight < 1)
+            {
+                if (flight < .5)
+                {
+                    float t = (float)flight * 2f;
+                    int alpha = (int)(190 * (1 - t));
+                    using (var spark = new Pen(Color.FromArgb(alpha, 220, 163, 68), 2))
+                    {
+                        spark.StartCap = spark.EndCap = LineCap.Round;
+                        for (int i = 0; i < 3; i++)
+                        {
+                            double angle = (i - 1) * .64 + (OutputLeft ? 0 : Math.PI);
+                            float dx = (float)Math.Cos(angle), dy = (float)Math.Sin(angle);
+                            float r = 13 + 25 * t, cx = frame.Width / 2f, cy = frame.Height / 2f;
+                            g.DrawLine(spark, cx + r * dx, cy + r * dy, cx + (r + 4) * dx, cy + (r + 4) * dy);
+                        }
+                    }
+                }
+                float scale = .1f + .9f * (float)Math.Min(1, flight * 1.65);
+                g.TranslateTransform(frame.Width / 2, frame.Height / 2);
+                g.RotateTransform((OutputLeft ? -15f : 15f) * (1 - (float)flight));
+                g.ScaleTransform(scale, scale);
+                g.TranslateTransform(-frame.Width / 2, -frame.Height / 2);
+            }
             Bubble(g, new RectangleF(1, 2, frame.Width - 3, 53), Color.FromArgb(250, 253, 252, 240), 14);
             using (Font icon = Face(15, FontStyle.Bold))
             using (Font file = Face(12, FontStyle.Bold))
@@ -426,7 +530,7 @@ namespace DDtop
             inputHit = Rectangle.Empty;
             if (editorOpen) return;
             inputHit = new Rectangle(leftOfPet ? frame.Width - 101 : 5, frame.Height - 33, 96, 29);
-            Bubble(g, inputHit, Color.FromArgb(245, 246, 251, 241), 14);
+            Bubble(g, inputHit, Color.FromArgb(246, Mist), 14);
             int radius = 4 + (int)Math.Round((1 + Math.Cos(pulse * Math.PI / 16)));
             using (Brush dot = new SolidBrush(Color.FromArgb(104, 167, 126)))
                 g.FillEllipse(dot, inputHit.X + 15 - radius, inputHit.Y + 14 - radius, radius * 2, radius * 2);
@@ -442,6 +546,26 @@ namespace DDtop
             using (StringFormat format = (StringFormat)StringFormat.GenericTypographic.Clone())
             {
                 format.FormatFlags |= StringFormatFlags.NoWrap;
+                if (editorOpen)
+                {
+                    string[] rows = composer.DraftRows(readingDraft);
+                    if (rows.Length > 0)
+                    {
+                        int step = composer.RowHeight;
+                        int block = rows.Length * step + 16;
+                        int x = width - composer.Width - 4;
+                        y -= block;
+                        Bubble(g, new RectangleF(x, y, composer.Width, block), Mist, 15);
+                        using (Font textFont = Face(15, FontStyle.Regular))
+                        using (Brush ink = new SolidBrush(Ink))
+                        {
+                            int first = Math.Max(0, (-y - 8) / step);
+                            for (int j = first; j < rows.Length && y + 8 + j * step < bottom; j++)
+                                g.DrawString(rows[j], textFont, ink, x + 15, y + 8 + j * step, format);
+                        }
+                        y -= 6; heightOfAll += block + 6;
+                    }
+                }
                 int count = Math.Max(1, lines.Count);
                 for (int i = count - 1; i >= 0; --i)
                 {
@@ -467,7 +591,7 @@ namespace DDtop
                             if (!user && age == 0 && offset == 0) x += (leftOfPet ? 1 : -1) * 2 * emerging;
                             GraphicsState state = g.Save();
                             g.SetClip(new Rectangle(0, 0, width, bottom));
-                            Bubble(g, new RectangleF(x, y, boxWidth, block), Color.FromArgb(alpha, user ? Color.FromArgb(201, 232, 209) : Color.FromArgb(251, 246, 221)), 10);
+                            Bubble(g, new RectangleF(x, y, boxWidth, block), Color.FromArgb(alpha, user ? UserBubble : PetBubble), 14);
                             using (Font mid = Face(font.Size * .94f, FontStyle.Regular))
                             using (Font far = Face(font.Size * .86f, FontStyle.Regular))
                             {
@@ -548,66 +672,127 @@ namespace DDtop
         private sealed class Composer : Form
         {
             private readonly PetSurfaces surfaces;
-            private readonly TextBox input = new TextBox();
-            private readonly Button send = new Button(), files = new Button(), close = new Button();
-            private readonly ContextMenuStrip fileMenu = new ContextMenuStrip();
-            internal bool MenuOpen { get { return fileMenu.Visible || sendingDialog; } }
-            private bool sendingDialog;
+            private readonly DraftEdit input = new DraftEdit();
+            private readonly Font face = Face(15, FontStyle.Regular);
+            private bool sending, arranging;
+            private int firstVisible, rowCount = 1;
+            internal int RowHeight { get { return face.Height; } }
+
             internal Composer(PetSurfaces surfaces)
             {
                 this.surfaces = surfaces;
                 AutoScaleMode = AutoScaleMode.None;
                 FormBorderStyle = FormBorderStyle.None;
                 StartPosition = FormStartPosition.Manual;
-                ShowInTaskbar = false; TopMost = true;
+                ShowInTaskbar = false;
+                TopMost = true;
                 Text = "与奶娃对话";
-                BackColor = Color.FromArgb(246, 250, 241);
-                ClientSize = new Size(304, 84);
-                Font = new Font("Microsoft YaHei UI", 9);
-                input.Multiline = true; input.AcceptsReturn = true; input.ScrollBars = ScrollBars.Vertical;
-                input.BorderStyle = BorderStyle.None; input.BackColor = BackColor; input.ForeColor = Ink;
-                input.AccessibleName = "消息输入框";
-                input.SetBounds(10, 8, 280, 38);
-                input.KeyDown += delegate(object s, KeyEventArgs e)
+                BackColor = Mist;
+                ClientSize = new Size(272, face.Height + 20);
+                input.Multiline = true;
+                input.WordWrap = true;
+                input.AcceptsReturn = true;
+                input.MaxLength = 12000;
+                input.ScrollBars = ScrollBars.None;
+                input.BorderStyle = BorderStyle.None;
+                input.Font = face;
+                input.BackColor = Mist;
+                input.ForeColor = Ink;
+                input.AccessibleName = "给奶娃的消息";
+                input.AccessibleDescription = "回车发送，Shift 加回车换行，Esc 收起。";
+                Controls.Add(input);
+                input.SetBounds(15, 10, Width - 30, RowHeight + 1);
+                input.ScrollTimeline = surfaces.ScrollConversation;
+                input.Resume = surfaces.ResumeEditor;
+                input.TextChanged += delegate { Reflow(); };
+                input.KeyUp += delegate { Reflow(); };
+                input.MouseUp += delegate { Reflow(); };
+                input.KeyDown += delegate(object sender, KeyEventArgs e)
                 {
-                    if (e.KeyCode == Keys.Enter && !e.Shift && !e.Control && !e.Alt)
+                    if (e.KeyCode == Keys.Enter && input.ConfirmingIme)
+                    {
+                        // The IME uses Enter to accept a candidate. That physical key never submits.
+                        if (!input.InIme) e.SuppressKeyPress = true;
+                        return;
+                    }
+                    if (e.KeyCode == Keys.Enter && e.Modifiers == Keys.None)
                     {
                         e.SuppressKeyPress = true;
-                        if (!surfaces.assistant.Busy) Submit();
+                        Submit();
                     }
-                    if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; surfaces.CloseEditor(); }
-                };
-                Configure(files, 8, 50, 124, 26, "附件", BackColor, Green);
-                Configure(send, 231, 49, 63, 27, "发送 ↗", Green, Color.White);
-                Configure(close, 171, 49, 56, 27, "收起", BackColor, Green);
-                send.Click += delegate { if (surfaces.assistant.Busy) surfaces.assistant.CancelChat(); else Submit(); };
-                close.Click += delegate { surfaces.CloseEditor(); };
-                files.Click += delegate
-                {
-                    fileMenu.Items.Clear();
-                    foreach (string item in surfaces.assistant.Files.StagedNames)
+                    else if (e.KeyCode == Keys.Escape && !input.InIme)
                     {
-                        string name = item;
-                        fileMenu.Items.Add("移除 " + name, null, delegate { surfaces.assistant.Files.Remove(name); });
+                        e.SuppressKeyPress = true;
+                        surfaces.CloseEditor();
                     }
-                    if (fileMenu.Items.Count > 0) fileMenu.Show(files, new Point(0, files.Height));
                 };
-                Controls.AddRange(new Control[] { input, files, close, send });
+                RoundWindow();
             }
 
-            private static void Configure(Button button, int x, int y, int w, int h, string text, Color back, Color fore)
+            private void RoundWindow()
             {
-                button.Text = text; button.ForeColor = fore; button.BackColor = back;
-                button.FlatStyle = FlatStyle.Flat; button.FlatAppearance.BorderSize = 0; button.Cursor = Cursors.Hand;
-                button.TextAlign = ContentAlignment.MiddleCenter; button.SetBounds(x, y, w, h);
+                using (GraphicsPath path = new GraphicsPath())
+                {
+                    const int arc = 30;
+                    path.AddArc(0, 0, arc, arc, 180, 90);
+                    path.AddArc(Width - arc, 0, arc, arc, 270, 90);
+                    path.AddArc(Width - arc, Height - arc, arc, arc, 0, 90);
+                    path.AddArc(0, Height - arc, arc, arc, 90, 90);
+                    path.CloseFigure();
+                    Region previous = Region;
+                    Region = new Region(path);
+                    if (previous != null) previous.Dispose();
+                }
             }
+
+            internal void Reflow()
+            {
+                if (arranging || input.IsDisposed || !input.IsHandleCreated) return;
+                arranging = true;
+                try
+                {
+                    rowCount = Math.Max(1, input.LineCount);
+                    int visibleLines = Math.Min(7, rowCount);
+                    int targetHeight = visibleLines * RowHeight + 20;
+                    if (Height != targetHeight)
+                    {
+                        Height = targetHeight;
+                        input.Height = visibleLines * RowHeight + 1;
+                        RoundWindow();
+                    }
+                    firstVisible = input.FirstVisible;
+                    surfaces.dirty = true;
+                    if (surfaces.editorOpen) surfaces.UpdatePosition();
+                }
+                finally { arranging = false; }
+            }
+
+            internal string[] DraftRows(bool entire)
+            {
+                if (!input.IsHandleCreated) return new string[0];
+                string text = input.Text;
+                if (text.Length == 0) return new string[0];
+                int count = entire ? rowCount : Math.Min(firstVisible, rowCount);
+                if (count == 0) return new string[0];
+                var result = new List<string>(count);
+                int start = 0;
+                for (int i = 1; i <= count; i++)
+                {
+                    int end = i == rowCount ? text.Length : input.GetFirstCharIndexFromLine(i);
+                    if (end < start) break;
+                    result.Add(text.Substring(start, end - start).TrimEnd('\r', '\n'));
+                    start = end;
+                }
+                return result.ToArray();
+            }
+
             private async void Submit()
             {
-                if (surfaces.assistant.Busy || sendingDialog) return;
+                if (surfaces.assistant.Busy || sending) return;
                 string message = input.Text.Trim();
                 if (message.Length == 0 && !surfaces.assistant.Files.StagedNames.Any()) return;
                 if (message.Length == 0) message = "请帮我看看这些附件。";
-                sendingDialog = true;
+                sending = true;
                 try
                 {
                     input.Clear();
@@ -617,40 +802,60 @@ namespace DDtop
                 {
                     if (!surfaces.disposed) { input.Text = message; MessageBox.Show(this, ex.Message, "消息未能发送"); }
                 }
-                finally { sendingDialog = false; }
+                finally { sending = false; }
             }
-            internal void FocusInput() { input.Focus(); }
-            internal void SetBusy(bool busy) { send.Text = busy ? "停止" : "发送 ↗"; }
-            internal void SyncFiles()
-            {
-                var names = surfaces.assistant.Files.StagedNames.ToArray();
-                files.Visible = names.Length != 0;
-                if (files.Visible)
-                {
-                    files.Text = "附件 " + names.Length + " ▾";
-                    files.AccessibleDescription = String.Join("、", names);
-                }
-            }
-            protected override bool ProcessCmdKey(ref Message msg, Keys key)
-            {
-                if (key == Keys.Escape) { surfaces.CloseEditor(); return true; }
-                return base.ProcessCmdKey(ref msg, key);
-            }
+
+            internal void FocusInput() { input.Focus(); Reflow(); }
+
             protected override void Dispose(bool disposing)
             {
-                if (disposing) fileMenu.Dispose();
+                if (disposing) face.Dispose();
                 base.Dispose(disposing);
             }
-        }
 
+            private sealed class DraftEdit : TextBox
+            {
+                [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hwnd, int message, IntPtr w, IntPtr l);
+                [DllImport("user32.dll")] private static extern short GetKeyState(int key);
+                internal Action<int> ScrollTimeline;
+                internal Action Resume;
+                internal bool InIme;
+                private bool commitKeyHeld;
+                internal bool ConfirmingIme { get { return InIme || commitKeyHeld; } }
+                internal int LineCount { get { return SendMessage(Handle, 0x00ba, IntPtr.Zero, IntPtr.Zero).ToInt32(); } }
+                internal int FirstVisible { get { return SendMessage(Handle, 0x00ce, IntPtr.Zero, IntPtr.Zero).ToInt32(); } }
+
+                protected override void WndProc(ref Message m)
+                {
+                    const int WM_KEYDOWN = 0x100, WM_KEYUP = 0x101, WM_MOUSEWHEEL = 0x20a;
+                    const int WM_IME_STARTCOMPOSITION = 0x10d, WM_IME_ENDCOMPOSITION = 0x10e;
+                    if (m.Msg == WM_MOUSEWHEEL && ScrollTimeline != null)
+                    {
+                        ScrollTimeline(unchecked((short)((m.WParam.ToInt64() >> 16) & 0xffff)));
+                        return;
+                    }
+                    if (m.Msg == WM_KEYDOWN || m.Msg == WM_IME_STARTCOMPOSITION)
+                        if (Resume != null) Resume();
+                    if (m.Msg == WM_IME_STARTCOMPOSITION) InIme = true;
+                    if (m.Msg == WM_IME_ENDCOMPOSITION)
+                    {
+                        commitKeyHeld = GetKeyState((int)Keys.Enter) < 0;
+                        InIme = false;
+                    }
+                    if (m.Msg == WM_KEYUP && m.WParam.ToInt32() == (int)Keys.Enter) commitKeyHeld = false;
+                    base.WndProc(ref m);
+                }
+            }
+        }
         public void Dispose()
         {
             if (disposed) return;
             disposed = true;
+            owner.VisibleChanged -= OwnerVisibilityChanged;
             assistant.ChatLine -= ChatLine;
             assistant.BusyChanged -= BusyChanged;
             assistant.Files.Changed -= AttachmentsChanged;
-            help.Dispose(); composer.Dispose(); history.Dispose(); output.Dispose(); actions.Dispose(); scissors.Dispose(); book.Dispose();
+            chatMenu.Dispose(); help.Dispose(); composer.Dispose(); history.Dispose(); output.Dispose(); actions.Dispose(); scissors.Dispose(); book.Dispose();
             if (timeline != null) timeline.Dispose();
         }
     }
