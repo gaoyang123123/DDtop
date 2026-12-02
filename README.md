@@ -1,10 +1,14 @@
 # DDtop
 
-DDtop 是一只住在 Windows 桌面角落的奶娃。单击它就能截屏、贴参考图、翻译屏幕上的文字，或者把聊到的事情收进清单。待机时它会安静眨眼，到点才来敲桌子。
+DDtop 是一只住在 Windows 桌面角落的奶娃。点头顶的小剪刀截图，把会议记录拖给它整理，或让它记住下班前要做的事。
+
+![奶娃截屏按钮、吞文档、逐字回复和交付文件的交互示例](docs/pet-interaction.gif)
+
+动图使用应用的实际渲染器和示例对话。
 
 ## 启动
 
-在 Windows 10 / 11（.NET Framework 4.7.2 或更新版本）双击 [dist/DDtop.exe](dist/DDtop.exe)。程序内嵌形象资源，可以单独运行。单击或右键奶娃打开菜单，按住左键移动它；系统托盘也有同一个菜单。隐藏奶娃之后，可以从托盘找回它。双击托盘图标打开聊天。
+在 Windows 10 / 11（.NET Framework 4.7.2 或更新版本）双击 [dist/DDtop-v2.exe](dist/DDtop-v2.exe)。程序内嵌形象资源，可以单独运行。单击奶娃，头顶会浮出两个按钮。点拿剪刀的奶娃截屏，点读书的奶娃看任务。按住左键可以移动奶娃。右键或系统托盘保留完整菜单，包括模型设置、历史对话和生成文件夹。若升级时旧版仍在运行，从托盘退出后再双击新版即可。模型密钥和历史记录沿用原来的用户数据目录。
 
 ## 截图和贴图
 
@@ -25,7 +29,20 @@ DDtop 是一只住在 Windows 桌面角落的奶娃。单击它就能截屏、�
 
 打开“模型设置”，填写兼容 **OpenAI Chat Completions** 的服务地址、密钥、对话模型 ID、视觉模型 ID 和翻译目标语言。例如本地兼容服务可填写 `http://localhost:1234/v1`，模型 ID 使用该服务实际加载的名称。云服务使用 HTTPS，本机免认证服务可将密钥留空。视觉模型需要支持 `image_url` 图片输入。
 
-聊天按 Enter 发送，Shift+Enter 换行。奶娃在本地保存最近 100 轮对话，每次请求会在长度预算内带上最近最多 8 轮、可编辑的“记忆便笺”和当前任务摘要。适合把“我习惯下午开会”这样的长期偏好写进便笺，旧对话超过窗口后，偏好仍会保留。可在便笺窗口清空聊天记录。
+鼠标停到奶娃身上，嘴边会浮现对话预览。点击闪动的「说句话…」才进入输入状态。Enter 发送，Shift+Enter 换行，Esc 收起输入框。奶娃的消息靠左，自己的消息靠右，滚轮可以翻看上文。回复按服务返回的文本片段实时出现。奶娃在本地保存最近 100 轮对话，每次请求会在长度预算内带上最近最多 8 轮、可编辑的“记忆便笺”和当前任务摘要。适合把“我习惯下午开会”这样的长期偏好写进便笺，旧对话超过窗口后，偏好仍会保留。可在便笺窗口清空聊天记录。
+
+## 把文件交给奶娃
+
+从资源管理器拖动一个或多个文件靠近奶娃。它会看向指针、张嘴迎接。拖到身体上松手，输入框里会出现附件。你可以说「把会议记录整理成三条结论，给我一个 Word 文档」，或「按负责人汇总成 Excel」。发送前可点击「附件」查看名称和移除文件。
+
+| 用途 | 支持情况 |
+| --- | --- |
+| 读取附件 | TXT、Markdown、CSV、TSV、JSON、LOG、DOCX 正文、XLSX 工作表单元格。 |
+| 识别图片 | PNG、JPEG、BMP、GIF 首帧，通过已配置的视觉模型提取信息。 |
+| 生成文件 | TXT、Markdown、CSV、TSV、DOCX 段落文档和 XLSX 表格。 |
+| 交付 | 文件卡从嘴边弹出，可拖进资源管理器或点击「另存」。已生成文件也可通过右键菜单「打开生成文件夹」找回。 |
+
+附件是拖放时的本地快照。发送请求时先提供可用文件名，模型按需调用工具读取内容；图片在识图工具调用时发送给视觉模型。每个文件上限 12 MiB，会话最多 24 个文件、合计 36 MiB。附件在本次运行期间可继续追问，输出会保存到磁盘，重名自动编号。Word 和 Excel 使用内容提取与新建文档，复杂排版、宏和图表不参与还原。PDF 暂未接入。
 
 ## 任务和提醒
 
@@ -39,9 +56,11 @@ DDtop 是一只住在 Windows 桌面角落的奶娃。单击它就能截屏、�
 
 ## 从源码构建
 
-在项目目录运行 `build.cmd`，输出为 `dist\DDtop.exe`。使用 Windows 自带的 .NET Framework C# 编译器和 Windows Forms，无需 NuGet 包。Pet.cs 管理宠物、托盘和快捷键，Capture.cs 处理截屏与贴图，Assistant.cs 管理模型接口和记忆，TaskBook.cs 负责本地任务和提醒。
+在项目目录运行 `build.cmd`，输出为 `dist\DDtop-v2.exe`。使用 Windows 自带的 .NET Framework C# 编译器和 Windows Forms，无需 NuGet 包。Pet.cs 管理宠物、拖放和快捷键，PetAnimator.cs 驱动角色动作，PetSurfaces.cs 绘制悬浮交互。Capture.cs 处理截屏与贴图，TaskBook.cs 管理任务，Assistant.cs 与 AgentAssistant.cs 共享模型配置和对话记忆。
 
-在交互式 Windows 桌面可运行 `powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests\smoke.ps1`，使用临时数据目录验证桌宠启动、菜单、截图及取消后的恢复。
+AgentSwarm.cs 将 OpenAI Swarm 的流式工具循环移植到 C#，支持拼接 SSE 分片、顺序执行工具和把结果回传模型。FileWorkspace.cs 处理当前会话附件及本地输出。工具包括读取文件、调用视觉模型、创建文件、查看清单和提议任务。一次对话最多执行 16 次工具调用。应用直接使用已配置的 OpenAI 兼容服务。上游代码见 [OpenAI Swarm](https://github.com/openai/swarm/tree/6af0b4caf37dca4526dfd98e9fbd8ce36e7eeb22)，许可见 [MIT 授权](AgentSwarm.LICENSE.txt)。
+
+在交互式 Windows 桌面可运行 `powershell.exe -NoProfile -STA -ExecutionPolicy Bypass -File tests\smoke.ps1`，使用临时数据目录验证桌宠启动、菜单、悬停预览、头顶工具、文件拖放和文件卡。运行 tests/agent.ps1 可通过本地模拟 HTTP 服务验证流式与工具调用；tests/files-check.ps1 可独立验证文档读写。
 
 ## 形象来源
 

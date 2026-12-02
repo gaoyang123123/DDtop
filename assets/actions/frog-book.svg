@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 64 64" fill="none">
+<defs>
+ <linearGradient id="bg" x1=".15" y1="0" x2=".8" y2="1" gradientUnits="objectBoundingBox"><stop stop-color="#FFFFF1"/><stop offset="1" stop-color="#C6E1C6"/></linearGradient>
+ <linearGradient id="skin" x2=".4" y2="1"><stop stop-color="#FFEA85"/><stop offset="1" stop-color="#F4C54D"/></linearGradient>
+</defs>
+<rect x="4" y="6" width="56" height="55" rx="19" fill="#455D49" opacity=".19"/>
+<rect x="4.5" y="3.5" width="55" height="55" rx="18" fill="url(#bg)" stroke="#718C72" stroke-width="1.7"/>
+<path d="M9 28v-5c0-8 5-15 14-15h8" stroke="white" stroke-width="2.4" stroke-linecap="round" opacity=".9"/>
+<g stroke="#584F3D" stroke-linecap="round" stroke-linejoin="round">
+<path d="M12 35c-2-4-1-8 2-11-1-7 3-12 8-12 4 0 7 3 8 6 2-1 4-1 6 0 2-4 5-5 8-3 4 2 4 6 3 10 4 4 4 10 0 13-6 5-28 5-35-3z" fill="url(#skin)" stroke-width="2"/>
+<ellipse cx="22" cy="20.4" rx="5" ry="6" fill="#C3D868" stroke-width="1.3"/>
+<ellipse cx="40.1" cy="21.8" rx="4.2" ry="4.8" fill="#C3D868" stroke-width="1.3"/>
+<path d="M21.7 18.7v4m18.1-2.9v3" stroke-width="2.8"/>
+<path d="M18 31q8 4 18-1" stroke-width="1.6"/>
+</g>
+<ellipse cx="15.8" cy="28.6" rx="2.5" ry="1.1" fill="#F3A777"/><ellipse cx="42.5" cy="29.5" rx="2" ry="1" fill="#F3A777"/><g stroke-linecap="round" stroke-linejoin="round">
+<path d="M10.4 33q9.7-3.1 20 3.8 9.1-6.9 21.6-5.5l-.5 17.6q-11.2-.9-20.3 5.2-9.9-6.1-19.8-4.7z" fill="#629781" stroke="#3A5C4E" stroke-width="2"/>
+<path d="M13.3 31.4q8.4-1 17.4 5 9.1-6.7 18.7-6.3l-.4 15.1q-8.9.7-17.7 6.2-9.7-5.8-17.4-5.1z" fill="#FFF1C5" stroke="#637B60" stroke-width="1.5"/>
+<path d="M31 37v12.8m-13.8-13.5q5.5.2 10 3m-9.5 1q5 .2 9.1 2.5m8.3-4q4.1-2.6 10-3.8m-10 7.9q4.4-2.5 8.1-3.1" stroke="#A4A081" stroke-width="1.3"/>
+<path d="M41 32.1l4-1.2-.1 8.4-2-1.3-2 2.5z" fill="#DB7759"/>
+<path d="M10.9 37.8q3.6-.9 5 2.2c.4 2.4-1.8 4.7-4 4-2.8-.8-3.6-4.4-1-6.2zm39.8.5q-3.4-1.4-4.9 1.7c-.9 2.5.8 4.8 3.7 4.4 3.4-.5 4.2-4.3 1.2-6.1z" fill="#F6D260" stroke="#66553E" stroke-width="1.4"/>
+</g></svg>

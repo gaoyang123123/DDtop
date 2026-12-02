@@ -17,7 +17,7 @@ using System.Windows.Forms;
 
 namespace DDtop
 {
-    internal sealed class AssistantService : IDisposable
+    internal sealed partial class AssistantService : IDisposable
     {
         internal sealed class ApiSettings
         {
@@ -56,12 +56,6 @@ namespace DDtop
         {
             public Entry message { get; set; }
         }
-        internal sealed class TaskSuggestion
-        {
-            public string title { get; set; }
-            public string due { get; set; }
-        }
-
         private readonly string folder = LocalStorage.Root;
         private readonly TaskBook tasks;
         private readonly HttpClient client;
@@ -196,7 +190,7 @@ namespace DDtop
                 var model = SettingField(layout, "对话模型 ID", settings.ChatModel);
                 var vision = SettingField(layout, "截图翻译模型 ID（需支持图像输入）", settings.VisionModel);
                 var lang = SettingField(layout, "翻译成", settings.Language);
-                AddRow(layout, new Label { Dock = DockStyle.Fill, AutoSize = true, Text = "密钥使用当前 Windows 用户的 DPAPI 加密。对话会连同近期记录、记忆便笺和任务摘要发送到所选服务。截图每次单独确认。" }, SizeType.Percent, 100);
+                AddRow(layout, new Label { Dock = DockStyle.Fill, AutoSize = true, Text = "密钥使用当前 Windows 用户的 DPAPI 加密。对话会连同近期记录、记忆便笺和任务摘要发送到所选服务。添加附件后，对话可按需读取附件内容并发送到该服务。截图翻译单独确认。" }, SizeType.Percent, 100);
                 var row = Row();
                 var save = ButtonFor("保存"); var cancel = ButtonFor("取消");
                 row.Controls.AddRange(new Control[] { save, cancel });
@@ -236,6 +230,23 @@ namespace DDtop
             {
                 string key = Reveal(config.Secret);
                 if (key.Length > 0) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+                if (IsQwenOmniFlash(model))
+                {
+                    var payload = new { model = model, messages = messages, stream = true, reasoning_effort = "none", modalities = new[] { "text" } };
+                    req.Content = new StringContent(json.Serialize(payload), Encoding.UTF8, "application/json");
+                    using (var reply = await client.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, token))
+                    {
+                        if (!reply.IsSuccessStatusCode) throw new InvalidOperationException("视觉模型返回 HTTP " + (int)reply.StatusCode + "。请检查地址、密钥及模型权限。");
+                        // A deadline must also cover the response body after response headers.
+                        using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(token))
+                        {
+                            deadline.CancelAfter(TimeSpan.FromSeconds(100));
+                            var result = await AgentSwarm.Parse(reply.Content, json, delegate {}, deadline.Token);
+                            if (result.Calls.Length != 0) throw new InvalidDataException("视觉模型没有返回文本。");
+                            return result.Text;
+                        }
+                    }
+                }
                 req.Content = new StringContent(json.Serialize(new { model = model, messages = messages, stream = false }), Encoding.UTF8, "application/json");
                 using (var response = await client.SendAsync(req, token))
                 {
@@ -298,17 +309,20 @@ namespace DDtop
 
         private void RefreshTranscript()
         {
+            if (transcript == null || transcript.IsDisposed) return;
             var display = new StringBuilder();
             if (memory.History.Count == 0) display.Append("奶娃\n今天想一起做点什么？可以说“帮我记一个任务，明天下午三点交稿”。\n");
             foreach (var m in memory.History)
                 display.Append(m.role == "user" ? "你" : "奶娃").AppendLine().AppendLine(m.content).AppendLine();
+            if (Busy && activeInput != null) display.AppendLine("你").AppendLine(activeInput).AppendLine().AppendLine("奶娃").AppendLine(activeReply);
             transcript.Text = display.ToString();
             transcript.SelectionStart = transcript.TextLength;
             transcript.ScrollToCaret();
         }
 
-        private void EditMemory()
+        internal void EditMemory()
         {
+            if (Busy) return;
             using (var form = Window("奶娃 · 记忆便笺", 480, 340))
             {
                 var layout = Column(form);
@@ -331,97 +345,6 @@ namespace DDtop
                     catch (Exception ex) { MessageBox.Show(form, ex.Message, "删除失败"); }
                 };
                 form.ShowDialog(chat);
-            }
-        }
-
-        private TaskSuggestion ExtractSuggestion(ref string reply)
-        {
-            // A proposal has no side effects until the local user confirms the exact fields.
-            const string marker = "DDTOP_TASK ";
-            int start = reply.LastIndexOf("\n" + marker, StringComparison.Ordinal);
-            if (start < 0 && !reply.StartsWith(marker, StringComparison.Ordinal)) return null;
-            start = Math.Max(0, start);
-            string line = reply.Substring(start).TrimStart();
-            if (line.IndexOf('\n') >= 0) return null;
-            try
-            {
-                var suggestion = json.Deserialize<TaskSuggestion>(line.Substring(marker.Length));
-                if (suggestion == null || String.IsNullOrWhiteSpace(suggestion.title) || suggestion.title.Trim().Length > 160) return null;
-                reply = reply.Substring(0, start).Trim();
-                if (reply.Length == 0) reply = "我整理了一条待办建议。";
-                return suggestion;
-            }
-            catch (ArgumentException) { return null; }
-            catch (InvalidOperationException) { return null; }
-        }
-
-        private void ConfirmTask(TaskSuggestion suggestion)
-        {
-            DateTime? due = null;
-            DateTime date;
-            if (!String.IsNullOrWhiteSpace(suggestion.due))
-            {
-                if (!DateTime.TryParseExact(suggestion.due, "yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture,
-                    DateTimeStyles.None, out date))
-                { state.Text = "建议的任务时间无法识别，可在任务清单手动添加。"; return; }
-                due = date;
-            }
-            string prompt = suggestion.title.Trim() + "\n" + (due.HasValue ? "提醒时间  " + due.Value.ToString("yyyy-MM-dd HH:mm") : "无定时提醒");
-            if (MessageBox.Show(chat, prompt, "将奶娃的建议加入任务清单？", MessageBoxButtons.YesNo) == DialogResult.Yes)
-            { tasks.Add(suggestion.title.Trim(), due); state.Text = "已加入任务清单 · " + suggestion.title.Trim(); }
-        }
-
-        private async Task SendChat()
-        {
-            string input = compose.Text.Trim();
-            if (input.Length == 0 || chatRequest != null) return;
-            var config = settings;
-            var current = new CancellationTokenSource();
-            chatRequest = current;
-            send.Text = "取消发送"; notes.Enabled = false; compose.ReadOnly = true;
-            state.Text = "奶娃正在想…";
-            try
-            {
-                var messages = new List<Entry>();
-                string instruction = "你是 Windows 桌宠奶娃，用用户使用的语言简洁回应。现在的本地时间：" +
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm dddd") +
-                    "。当用户明确要求新增任务时，在答复的最后另起一行给出 DDTOP_TASK " +
-                    "{\"title\":\"任务名称\",\"due\":\"yyyy-MM-dd HH:mm\"}，没有时间请把 due 写为 null。" +
-                    "这只是建议，需要用户点击确认；不要声称已创建、完成或修改任务。你的其他文字不会改变任务。";
-                messages.Add(new Entry { role = "system", content = instruction });
-                string summary = tasks.Summary() ?? "";
-                messages.Add(new Entry { role = "user", content = "供参考的本地记忆便笺：\n" + memory.Notes +
-                    "\n当前本地任务摘要：\n" + summary.Substring(0, Math.Min(5000, summary.Length)) });
-                // Keep complete recent turns within the prompt budget.
-                int first = memory.History.Count, chars = 0;
-                while (first >= 2 && memory.History.Count - first < 16)
-                {
-                    int pair = memory.History[first - 1].content.Length + memory.History[first - 2].content.Length;
-                    if (chars + pair > 20000) break;
-                    chars += pair; first -= 2;
-                }
-                messages.AddRange(memory.History.Skip(first));
-                var question = new Entry { role = "user", content = input };
-                messages.Add(question);
-                string answer = await Complete(config, config.ChatModel, messages, current.Token);
-                if (disposed || current.IsCancellationRequested) return;
-                var suggestion = ExtractSuggestion(ref answer);
-                var updated = new Memory { Notes = memory.Notes, History = memory.History.Skip(Math.Max(0, memory.History.Count - 198)).ToList() };
-                updated.History.Add(question);
-                updated.History.Add(new Entry { role = "assistant", content = answer });
-                memory = updated;
-                RefreshTranscript();
-                compose.Clear(); state.Text = Destination();
-                try { Write("conversation.json", updated); }
-                catch (Exception ex) { MessageBox.Show(chat, ex.Message, "已收到回复，但聊天记录未写入磁盘"); }
-                if (suggestion != null && chat.Visible) ConfirmTask(suggestion);
-            }
-            catch (OperationCanceledException) { if (!disposed) state.Text = current.IsCancellationRequested ? "已取消，可重新发送。" : "请求超时，可重新发送。"; }
-            catch (Exception ex) { if (!disposed) state.Text = "发送失败：" + ex.Message; }
-            finally
-            {
-                chatRequest = null; current.Dispose();
-                if (!disposed) { send.Text = "发送"; compose.ReadOnly = false; notes.Enabled = true; }
             }
         }
 
@@ -489,6 +412,7 @@ namespace DDtop
             if (chatRequest != null) chatRequest.Cancel();
             foreach (var form in translations.ToArray()) form.Close();
             if (chat != null) { chat.Close(); chat.Dispose(); }
+            Files.Dispose();
             client.Dispose();
         }
     }

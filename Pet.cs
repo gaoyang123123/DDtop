@@ -1,6 +1,6 @@
 using System;
 using System.Drawing;
-using System.Drawing.Drawing2D;
+using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Reflection;
@@ -59,12 +59,18 @@ namespace DDtop
         private readonly NotifyIcon tray;
         private readonly Icon appIcon;
         private readonly ContextMenuStrip menu = new ContextMenuStrip();
-        private readonly Timer blinkTimer = new Timer { Interval = 5200 };
+        private readonly Timer animation = new Timer { Interval = 64 };
+        private readonly Stopwatch clock = Stopwatch.StartNew();
+        private readonly PetAnimator animator;
+        private readonly PetSurfaces surfaces;
+        private PointF gaze;
+        private double attention, faceRight, jaw, spokenAt = -10, swallowedAt = -10, spatAt = -10;
+        private bool fileOver, lastBlink, animatedLastFrame, hasDocument;
         private readonly Timer captureDelay = new Timer { Interval = 180 };
         private readonly ToolTip speech = new ToolTip { IsBalloon = true, ToolTipTitle = "奶娃捎话" };
-        private readonly Bitmap idle, blink;
+
         private readonly string locationFile = Path.Combine(LocalStorage.Root, "position.txt");
-        private bool blinking, hiddenByUser, restoreAfterGrab, dragging, grabbing;
+        private bool hiddenByUser, restoreAfterGrab, dragging, grabbing;
         private Point mouseDown, petStart;
         private string pendingNudge;
         private readonly ToolStripMenuItem visibility;
@@ -78,14 +84,23 @@ namespace DDtop
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
             AutoScaleMode = AutoScaleMode.None;
-            idle = LoadFrame("naiwa");
-            blink = LoadFrame("blink");
-            ClientSize = idle.Size;
+            AllowDrop = true;
+            using (var idle = LoadFrame("naiwa"))
+            using (var blink = LoadFrame("blink"))
+            {
+                ClientSize = new Size(176, idle.Height * 176 / idle.Width);
+                animator = new PetAnimator(idle, blink, ClientSize);
+            }
             var area = Screen.PrimaryScreen.WorkingArea;
             Location = new Point(area.Right - Width - 20, area.Bottom - Height - 10);
             RestorePosition();
 
             assistant = new AssistantService(tasks);
+            surfaces = new PetSurfaces(this, assistant, BeginGrab, tasks.ShowTasks);
+            hasDocument = assistant.Files.StagedNames.Length > 0;
+            assistant.Files.Changed += OnFilesChanged;
+            assistant.ChatLine += OnSpoken;
+            assistant.ArtifactReady += OnArtifact;
             menu.Font = new Font("Microsoft YaHei UI", 10f);
             menu.ShowImageMargin = false;
             menu.Items.Add("和奶娃聊聊", null, (s, e) => assistant.ShowChat());
@@ -94,10 +109,11 @@ namespace DDtop
             captureItem = (ToolStripMenuItem)menu.Items.Add("截屏 / 翻译", null, (s, e) => BeginGrab());
             pinItem = (ToolStripMenuItem)menu.Items.Add("贴出剪贴板图片", null, (s, e) => ScreenCapture.PinClipboard());
             menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("打开生成文件夹", null, (s, e) => OpenOutputs());
             menu.Items.Add("模型设置", null, (s, e) => assistant.ShowSettings());
             visibility = (ToolStripMenuItem)menu.Items.Add("隐藏奶娃", null, (s, e) => TogglePet());
             menu.Items.Add("关于 DDtop", null, (s, e) => MessageBox.Show(
-                "DDtop · 奶娃工位搭子\n\n单击奶娃打开工具，按住拖动可以搬家。\n双击托盘图标打开对话。\n\n奶蛙形象来源：yugh6（握石竹）\nhttps://github.com/yugh6/Naiwa\nPolyForm Noncommercial License 1.0.0\nhttps://polyformproject.org/licenses/noncommercial/1.0.0/", Text));
+                "DDtop · 奶娃工位搭子\n\n单击奶娃打开剪刀和清单；悬停聊天，拖文件给它读。\n双击托盘图标打开对话。\n\n奶蛙形象来源：yugh6（握石竹）\nhttps://github.com/yugh6/Naiwa\nPolyForm Noncommercial License 1.0.0\nhttps://polyformproject.org/licenses/noncommercial/1.0.0/", Text));
             menu.Items.Add("退出 DDtop", null, (s, e) => Close());
             ContextMenuStrip = menu;
             appIcon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
@@ -105,11 +121,7 @@ namespace DDtop
             tray.DoubleClick += (s, e) => assistant.ShowChat();
             tray.BalloonTipClicked += (s, e) => tasks.ShowTasks();
             tasks.Nudge += OnNudge;
-            blinkTimer.Tick += (s, e) => {
-                blinking = !blinking;
-                blinkTimer.Interval = blinking ? 130 : 5200;
-                DrawPet();
-            };
+            animation.Tick += (s, e) => TickPet();
             captureDelay.Tick += (s, e) => {
                 captureDelay.Stop();
                 try { ScreenCapture.Start(assistant.Translate, FinishGrab); }
@@ -125,15 +137,7 @@ namespace DDtop
         {
             using (var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resource))
             using (var original = new Bitmap(stream))
-            {
-                var result = new Bitmap(144, Math.Max(1, original.Height * 144 / original.Width), PixelFormat.Format32bppPArgb);
-                using (var g = Graphics.FromImage(result))
-                {
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                    g.DrawImage(original, new Rectangle(Point.Empty, result.Size));
-                }
-                return result;
-            }
+                return new Bitmap(original);
         }
 
         private void RestorePosition()
@@ -172,7 +176,7 @@ namespace DDtop
         {
             base.OnShown(e);
             DrawPet();
-            blinkTimer.Start();
+            animation.Start();
             BindHotkey(captureItem, 1, Keys.A, "Ctrl+Alt+A");
             BindHotkey(pinItem, 2, Keys.V, "Ctrl+Alt+V");
         }
@@ -195,6 +199,7 @@ namespace DDtop
             if (grabbing) return;
             grabbing = true;
             restoreAfterGrab = Visible;
+            surfaces.HideAll();
             speech.Hide(this);
             Hide();
             captureDelay.Start();
@@ -214,7 +219,7 @@ namespace DDtop
         {
             hiddenByUser = !hiddenByUser;
             visibility.Text = hiddenByUser ? "显示奶娃" : "隐藏奶娃";
-            if (hiddenByUser) Hide(); else { Show(); DrawPet(); }
+            if (hiddenByUser) { surfaces.HideAll(); Hide(); } else { Show(); DrawPet(); }
         }
         private void OnNudge(string message)
         {
@@ -224,9 +229,118 @@ namespace DDtop
             else
                 tray.ShowBalloonTip(7000, "奶娃捎话", message, ToolTipIcon.Info);
         }
+        private void OnFilesChanged()
+        {
+            hasDocument = assistant.Files.StagedNames.Length > 0;
+            animatedLastFrame = true;
+        }
+        private void OnSpoken(string role, string text)
+        {
+            if (role == "assistant" && !String.IsNullOrEmpty(text)) spokenAt = clock.Elapsed.TotalSeconds;
+        }
+        private void OpenOutputs()
+        {
+            try
+            {
+                var folder = Directory.CreateDirectory(Path.Combine(LocalStorage.Root, "outputs"));
+                Process.Start(new ProcessStartInfo(folder.FullName) { UseShellExecute = true });
+            }
+            catch (Exception error) { OnNudge(error.Message); }
+        }
+        private void OnArtifact(string path)
+        {
+            spatAt = clock.Elapsed.TotalSeconds;
+            surfaces.OfferArtifact(path);
+            if (!Visible || grabbing) tray.ShowBalloonTip(5000, "奶娃完成了文件", path, ToolTipIcon.Info);
+        }
+
+        private void TickPet()
+        {
+            if (!Visible || grabbing) return;
+            surfaces.Tick();
+            double now = clock.Elapsed.TotalSeconds;
+            var cursor = PointToClient(Cursor.Position);
+            double dx = cursor.X - Width * .427, dy = cursor.Y - Height * .184;
+            double distance = Math.Max(1, Math.Sqrt(dx * dx + dy * dy));
+            // Explorer announces the file type only on DragEnter. Track a held pointer
+            // in the approach zone without placing an invisible window over other apps.
+            bool approaching = !Capture && !dragging && !assistant.Busy &&
+                (fileOver || ((Control.MouseButtons & MouseButtons.Left) != 0 && distance < Width * 1.9));
+            double target = approaching ? Math.Max(.22, Math.Min(1, 1.30 - distance / (Width * 1.8))) : 0;
+            attention = Approach(attention, target, .23);
+            if (approaching) gaze = new PointF((float)(dx / distance), (float)(dy / distance));
+            bool turned = approaching && (dx > Width * .20 || (faceRight > .5 && dx > 0));
+            faceRight = Approach(faceRight, turned ? 1 : 0, .24);
+            double swallow = (now - swallowedAt) / .76, spit = (now - spatAt) / .88;
+            double mouth = fileOver ? 1 : target > .72 ? (target - .72) / .28 : 0;
+            if (swallow < 1) mouth = Math.Max(mouth, .9 * (1 - swallow));
+            if (spit < 1) mouth = Math.Max(mouth, Math.Sin(Math.PI * spit));
+            if (now - spokenAt < .48) mouth = Math.Max(mouth, .18 + .52 * Math.Abs(Math.Sin(now * 13)));
+            jaw = Approach(jaw, mouth, .36);
+            bool blink = now % 4.85 < .15;
+            bool animate = attention > 0 || jaw > 0 || faceRight > 0 || hasDocument || swallow < 1 || spit < 1;
+            if (animate || animatedLastFrame || blink != lastBlink)
+                DrawPet();
+            animatedLastFrame = animate;
+            lastBlink = blink;
+        }
+        private static double Approach(double current, double desired, double step)
+        {
+            return current + Math.Max(-step, Math.Min(step, desired - current));
+        }
         private void DrawPet()
         {
-            if (Visible && IsHandleCreated) LayeredWindow.Draw(Handle, blinking ? blink : idle);
+            if (!Visible || !IsHandleCreated) return;
+            double now = clock.Elapsed.TotalSeconds;
+            double swallow = (now - swallowedAt) / .76, spit = (now - spatAt) / .88;
+            var frame = animator.Render(now, now % 4.85 < .15, gaze, attention, faceRight, jaw, hasDocument,
+                swallow < 1 ? swallow : -1, spit < 1 ? spit : -1);
+            LayeredWindow.Draw(Handle, frame);
+        }
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            if (!grabbing && !fileOver && Control.MouseButtons == MouseButtons.None) surfaces.Hover();
+        }
+        protected override void OnLocationChanged(EventArgs e)
+        {
+            base.OnLocationChanged(e);
+            if (surfaces != null) surfaces.UpdatePosition();
+        }
+        protected override void OnDragEnter(DragEventArgs e)
+        {
+            base.OnDragEnter(e);
+            fileOver = !assistant.Busy && e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop) &&
+                (e.AllowedEffect & DragDropEffects.Copy) != 0;
+            e.Effect = fileOver ? DragDropEffects.Copy : DragDropEffects.None;
+            if (fileOver) TickPet();
+        }
+        protected override void OnDragOver(DragEventArgs e)
+        {
+            base.OnDragOver(e);
+            e.Effect = fileOver && !assistant.Busy ? DragDropEffects.Copy : DragDropEffects.None;
+        }
+        protected override void OnDragLeave(EventArgs e)
+        {
+            fileOver = false;
+            base.OnDragLeave(e);
+        }
+        protected override void OnDragDrop(DragEventArgs e)
+        {
+            base.OnDragDrop(e);
+            bool accepted = fileOver && !assistant.Busy;
+            fileOver = false;
+            if (!accepted) return;
+            try
+            {
+                var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (paths == null || paths.Length == 0) return;
+                assistant.Files.Stage(paths);
+                swallowedAt = clock.Elapsed.TotalSeconds;
+                surfaces.ShowAttachmentInput();
+                DrawPet();
+            }
+            catch (Exception error) { OnNudge(error.Message); }
         }
         protected override void OnMouseDown(MouseEventArgs e)
         {
@@ -254,7 +368,8 @@ namespace DDtop
             base.OnMouseUp(e);
             if (e.Button != MouseButtons.Left) return;
             Capture = false;
-            if (dragging) SavePosition(); else menu.Show(Cursor.Position);
+            if (dragging) SavePosition(); else surfaces.ToggleActions();
+            dragging = false;
         }
         protected override void Dispose(bool disposing)
         {
@@ -262,10 +377,14 @@ namespace DDtop
             {
                 if (IsHandleCreated) { UnregisterHotKey(Handle, 1); UnregisterHotKey(Handle, 2); }
                 tasks.Nudge -= OnNudge;
-                blinkTimer.Dispose(); captureDelay.Dispose();
+                animation.Dispose(); captureDelay.Dispose();
+                assistant.ChatLine -= OnSpoken;
+                assistant.ArtifactReady -= OnArtifact;
+                assistant.Files.Changed -= OnFilesChanged;
+                surfaces.Dispose();
                 tray.Visible = false; tray.Dispose(); appIcon.Dispose();
                 assistant.Dispose(); tasks.Dispose(); speech.Dispose(); menu.Dispose();
-                idle.Dispose(); blink.Dispose();
+                animator.Dispose();
             }
             base.Dispose(disposing);
         }

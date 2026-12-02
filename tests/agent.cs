@@ -1,0 +1,180 @@
+// Compile with tests/agent.ps1. All data stays under that script's temporary directory.
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Web.Script.Serialization;
+using System.Windows.Forms;
+
+namespace DDtop
+{
+    internal static class LocalStorage { public static string Root { get { return Environment.GetEnvironmentVariable("DDTOP_DATA_DIR"); } } }
+
+    internal static class AgentTest
+    {
+        private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
+        private static readonly ManualResetEvent FirstVisible = new ManualResetEvent(false);
+        private static readonly ManualResetEvent CancelVisible = new ManualResetEvent(false);
+        private static void Check(bool value, string msg) { if (!value) throw new InvalidOperationException(msg); }
+        private static void Send(Stream stream, string text) { var bytes = Encoding.UTF8.GetBytes(text); stream.Write(bytes,0,bytes.Length); stream.Flush(); }
+        private static string ReadLine(Stream stream)
+        {
+            var data = new List<byte>(); int c;
+            while ((c = stream.ReadByte()) != 10) { if (c < 0) throw new EndOfStreamException(); if(c != 13)data.Add((byte)c); }
+            return Encoding.ASCII.GetString(data.ToArray());
+        }
+        private static string Request(Stream stream)
+        {
+            Check(ReadLine(stream) == "POST /v1/chat/completions HTTP/1.1","endpoint");
+            var headers = new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+            string line;
+            while ((line = ReadLine(stream)).Length != 0)
+            { int n = line.IndexOf(':'); headers[line.Substring(0,n)] = line.Substring(n+1).Trim(); }
+            Check(headers["Authorization"] == "Bearer local-fixture", "DPAPI bearer header");
+            if(headers.ContainsKey("Expect")) Send(stream, "HTTP/1.1 100 Continue\r\n\r\n");
+            var buffer = new byte[Int32.Parse(headers["Content-Length"])];
+            for(int i=0;i<buffer.Length;) { int n=stream.Read(buffer,i,buffer.Length-i); if(n<=0)throw new EndOfStreamException();i+=n; }
+            return Encoding.UTF8.GetString(buffer);
+        }
+
+        private static void Chunk(Stream s, object delta, string finish)
+        {
+            Send(s, "data: " + Json.Serialize(new { choices = new[] { new { index=0,delta=delta,finish_reason=finish } } }) + "\r\n\r\n");
+        }
+
+        private static void Call(Stream s, string[] names, string[] args)
+        {
+            for (int i=0;i<names.Length;i++)
+            {
+                string id = names[i] + "_id";
+                Chunk(s,new { tool_calls = new[]{new {index=i,id=id,type="function",function=new { name=names[i],arguments=args[i].Substring(0,3)}}}},null);
+            }
+            for (int i=names.Length-1;i>=0;i--)
+                Chunk(s,new { tool_calls = new[]{new {index=i,function=new {arguments=args[i].Substring(3)}}}},null);
+            Chunk(s,new {}, "tool_calls");
+            Send(s,"data: [DONE]\n\n");
+        }
+
+        private static void Server(TcpListener listener)
+        {
+            for (int turn=0;turn<11;turn++) using (var socket=listener.AcceptTcpClient()) using(var s=socket.GetStream())
+            {
+                string body = Request(s);
+                Check(body.Contains("\"reasoning_effort\":\"none\""),"Qwen 3.8 preserve_thinking off");
+                if(turn==6)
+                {
+                    Check(body.Contains("\"tools\":"),"tools offered on first round");
+                    Send(s,"HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"error\":{\"message\":\"This model does not support tools\"}}");
+                    continue;
+                }
+                if(turn==7)
+                {
+                    Check(!body.Contains("\"tools\":"),"unsupported tools removed for single retry");
+                    Send(s,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n");
+                    Chunk(s,new {content="退回文本模式"},"stop");continue;
+                }
+                if (turn == 4)
+                {
+                    // Non-streaming JSON from a compatible server that ignored stream=true.
+                    Check(body.Contains("已完成") && body.Contains("memory-marker"),"history reloaded after restart");
+                    string reply=Json.Serialize(new { choices=new[]{new {message=new {role="assistant",content="记得。"}}}});
+                    Send(s,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n"+reply);
+                    continue;
+                }
+                Send(s,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n: heartbeat\r\n\r\n");
+                switch(turn)
+                {
+                    case 0:
+                        Check(body.Contains("\"stream\":true") && body.Contains("read_file") && body.Contains("input.txt") && !body.Contains("corrected total: 39"),"attachment consent and tools");
+                        Chunk(s,new {content="我来读文件。"},null);
+                        Check(FirstVisible.WaitOne(5000),"first text streamed before tool round completes");
+                        Call(s,new[]{"read_file","list_tasks"},new[]{"{\"name\":\"input.txt\"}","{ }"});break;
+                    case 1:
+                        Check(body.Contains("corrected total: 39") && body.Contains("read_file_id") && body.Contains("\"role\":\"tool\""),"actual tool result in follow-up");
+                        Call(s,new[]{"write_file"},new[]{"{\"name\":\"report.md\",\"content\":\"总计 39\"}"});break;
+                    case 2:
+                        Check(body.Contains("已保存") && body.Contains("write_file_id"),"write result");
+                        Call(s,new[]{"read_file"},new[]{"{\"name\":\"../unattached.txt\"}"});break;
+                    case 3:
+                        Check(body.Contains("工具失败"),"unattached files rejected");
+                        Chunk(s,new {content="已完成"},null); Chunk(s,new {content="。"},"stop"); Send(s,"data: [DONE]\n\n");break;
+                                        case 8:
+                        Call(s,new[]{"inspect_image"},new[]{"{\"name\":\"sample.png\",\"question\":\"读图\"}"});break;
+                    case 9:
+                        Check(body.Contains("data:image/jpeg;base64,") && body.Contains("\"modalities\":[\"text\"]") &&
+                            !body.Contains("\"tools\":"), "vision input and Qwen text-only response");
+                        Chunk(s,new {content="图片内容 456"},"stop");break;
+                    case 10:
+                        Check(body.Contains("图片内容 456"),"vision result reached agent");
+                        Chunk(s,new {content="读图：456"},"stop");break;
+                    case 5:
+                        Chunk(s,new {content="正在处理…"},null);
+                        Check(CancelVisible.WaitOne(5000),"cancellation before EOF");Thread.Sleep(125);break;
+                }
+            }
+        }
+
+        private static void Pump(Task work)
+        {
+            var until = DateTime.UtcNow.AddSeconds(15);
+            while(!work.IsCompleted && DateTime.UtcNow<until) { Application.DoEvents();Thread.Sleep(5); }
+            Check(work.IsCompleted,"request timed out"); work.GetAwaiter().GetResult();
+        }
+
+        [STAThread]
+        public static int Main()
+        {
+            try
+            {
+                Check(!String.IsNullOrWhiteSpace(LocalStorage.Root), "requires isolated data root");
+                SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
+                Directory.CreateDirectory(LocalStorage.Root);
+                var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
+                var mock=Task.Run(()=>Server(listener));
+                try
+                {
+                    var config=new AssistantService.ApiSettings {ChatModel="qwen3.8-omni-flash",VisionModel="qwen3.8-omni-flash",Address="http://127.0.0.1:"+((IPEndPoint)listener.LocalEndpoint).Port+"/v1",
+                        Secret=Convert.ToBase64String(ProtectedData.Protect(Encoding.UTF8.GetBytes("local-fixture"),null,DataProtectionScope.CurrentUser))};
+                    File.WriteAllText(Path.Combine(LocalStorage.Root,"api.json"),Json.Serialize(config));
+                    File.WriteAllText(Path.Combine(LocalStorage.Root,"conversation.json"),"{\"Notes\":\"memory-marker\",\"History\":[]}");
+                    string path=Path.Combine(LocalStorage.Root,"input.txt");File.WriteAllText(path,"corrected total: 39");
+                    using(var tasks=new TaskBook()) using(var agent=new AssistantService(tasks))
+                    {
+                        agent.Files.Stage(new[]{path}); bool saved=false;
+                        agent.ChatLine += (role,value)=>{if (role=="assistant" && value=="我来读文件。") FirstVisible.Set();};
+                        agent.ArtifactReady += file=>{saved=File.ReadAllText(file)=="总计 39";};
+                        Pump(agent.SendFromPet("请整理成一份报告"));
+                        Check(saved && agent.RecentEntries.Last().content.Contains("已完成。"),"real artifact and rendered text");
+                    }
+                    using(var tasks=new TaskBook()) using(var agent=new AssistantService(tasks))
+                    {
+                        Pump(agent.SendFromPet("还记得吗？"));
+                        Check(agent.RecentEntries.Count()==4 && agent.RecentEntries.Last().content=="记得。","JSON compatibility and persistence");
+                        agent.ChatLine+=(role,value)=>{if(value=="正在处理…"){agent.CancelChat();CancelVisible.Set();}};
+                        Pump(agent.SendFromPet("取消测试"));
+                        Check(!agent.Busy && agent.RecentEntries.Last().content.Contains("已取消"),"stream cancellation");
+                        Pump(agent.SendFromPet("仅文本测试"));
+                        Check(agent.RecentEntries.Last().content.Contains("退回文本模式"), "explicit unsupported-tools fallback");
+                        var image = Path.Combine(LocalStorage.Root, "sample.png");
+                        using(var bitmap = new System.Drawing.Bitmap(4,4)) bitmap.Save(image,System.Drawing.Imaging.ImageFormat.Png);
+                        agent.Files.Stage(new[]{image});
+                        Pump(agent.SendFromPet("读图"));
+                        Check(agent.RecentEntries.Last().content.Contains("读图：456"), "multimodal agent");
+                    }
+                    mock.GetAwaiter().GetResult();
+                    Console.WriteLine("PASS streaming, indexed fragmented calls, tool loop, read/write, unshared file rejection, persistence, JSON fallback, cancellation, Qwen no-thinking requests, text-only retry, vision tool");
+                    return 0;
+                }
+                catch { if(mock.IsFaulted) mock.GetAwaiter().GetResult(); throw; }
+                finally {listener.Stop();}
+            }
+            catch(Exception ex){Console.Error.WriteLine(ex);return 1;}
+        }
+    }
+}
