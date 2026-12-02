@@ -61,9 +61,50 @@ namespace DDtop
             Send(s,"data: [DONE]\n\n");
         }
 
+        // Bailian repeats the call identity on argument deltas. The repeated
+        // characters in the filename are real argument data and must all survive.
+        private static void QwenSummaryCall(Stream stream)
+        {
+            const string args = "{\"name\":\"会议aaa.txt\"}";
+            for (int i = -1; i < args.Length; i++)
+                Chunk(stream, new { tool_calls = new[] { new {
+                    index = 0, id = "call_summary", type = "function",
+                    function = new { name = i == -1 ? "read_file" : null,
+                        arguments = i == -1 ? "" : args[i].ToString() }
+                } } }, null);
+            Chunk(stream, new {}, "tool_calls");
+            Send(stream, "data: [DONE]\n\n");
+        }
+
+        private static void VerifyMetadataMerge()
+        {
+            var turn = new AgentSwarm.Turn();
+            Action<string, string, string, string> push = (id, type, name, args) =>
+                turn.Merge(new AgentSwarm.Packet { choices = new[] { new AgentSwarm.Choice {
+                    delta = new AgentSwarm.Delta { tool_calls = new[] { new AgentSwarm.DeltaCall {
+                        index = 0, id = id, type = type,
+                        function = new AgentSwarm.Function { name = name, arguments = args }
+                    } } }
+                } } }, ignored => {});
+            push("call_exact", "function", "read_", "");
+            push("call_exact", "function", "file", "");
+            push("", "function", "read_file", "{");
+            push(null, "function", null, " ");
+            push("call_exact", "function", null, " ");
+            push("call_exact", "function", null, "}");
+            turn.Merge(new AgentSwarm.Packet { choices = new[] { new AgentSwarm.Choice {
+                finish_reason = "tool_calls" } } }, ignored => {});
+            var call = turn.Finish(true).Single();
+            Check(call.id == "call_exact" && call.type == "function" &&
+                call.function.name == "read_file" && call.function.arguments == "{  }", "Qwen stream metadata");
+            try { push("call_other", "function", null, ""); }
+            catch (InvalidDataException) { return; }
+            throw new InvalidOperationException("Conflicting call IDs must be rejected before tool execution.");
+        }
+
         private static void Server(TcpListener listener)
         {
-            for (int turn=0;turn<11;turn++) using (var socket=listener.AcceptTcpClient()) using(var s=socket.GetStream())
+            for (int turn=0;turn<13;turn++) using (var socket=listener.AcceptTcpClient()) using(var s=socket.GetStream())
             {
                 string body = Request(s);
                 Check(body.Contains("\"reasoning_effort\":\"none\""),"Qwen 3.8 preserve_thinking off");
@@ -113,6 +154,13 @@ namespace DDtop
                     case 10:
                         Check(body.Contains("图片内容 456"),"vision result reached agent");
                         Chunk(s,new {content="读图：456"},"stop");break;
+                    case 11:
+                        Check(body.Contains("这个文件简要总结下"), "file summary prompt");
+                        QwenSummaryCall(s); break;
+                    case 12:
+                        Check(body.Contains("\"tool_call_id\":\"call_summary\"") && body.Contains("周五交付验收材料"),
+                            "Qwen tool result pairs with the original ID and includes the attachment text");
+                        Chunk(s, new { content = "摘要：周五交付验收材料。" }, "stop"); break;
                     case 5:
                         Chunk(s,new {content="正在处理…"},null);
                         Check(CancelVisible.WaitOne(5000),"cancellation before EOF");Thread.Sleep(125);break;
@@ -133,6 +181,7 @@ namespace DDtop
             try
             {
                 Check(!String.IsNullOrWhiteSpace(LocalStorage.Root), "requires isolated data root");
+                VerifyMetadataMerge();
                 SynchronizationContext.SetSynchronizationContext(new WindowsFormsSynchronizationContext());
                 Directory.CreateDirectory(LocalStorage.Root);
                 var listener=new TcpListener(IPAddress.Loopback,0);listener.Start();
@@ -166,9 +215,14 @@ namespace DDtop
                         agent.Files.Stage(new[]{image});
                         Pump(agent.SendFromPet("读图"));
                         Check(agent.RecentEntries.Last().content.Contains("读图：456"), "multimodal agent");
+                        string attachment = Path.Combine(LocalStorage.Root,"会议aaa.txt");
+                        File.WriteAllText(attachment, "周五交付验收材料");
+                        agent.Files.Stage(new[]{attachment});
+                        Pump(agent.SendFromPet("这个文件简要总结下"));
+                        Check(agent.RecentEntries.Last().content == "摘要：周五交付验收材料。", "Qwen attachment summary");
                     }
                     mock.GetAwaiter().GetResult();
-                    Console.WriteLine("PASS streaming, indexed fragmented calls, tool loop, read/write, unshared file rejection, persistence, JSON fallback, cancellation, Qwen no-thinking requests, text-only retry, vision tool");
+                    Console.WriteLine("PASS streaming, indexed fragmented calls, tool loop, read/write, unshared file rejection, persistence, JSON fallback, cancellation, Qwen no-thinking requests, text-only retry, vision tool and repeated-ID attachment summary");
                     return 0;
                 }
                 catch { if(mock.IsFaulted) mock.GetAwaiter().GetResult(); throw; }

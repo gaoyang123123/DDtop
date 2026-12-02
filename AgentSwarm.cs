@@ -56,8 +56,36 @@ namespace DDtop
 
         private sealed class PendingCall
         {
-            public StringBuilder Id = new StringBuilder(), Type = new StringBuilder(),
-                Name = new StringBuilder(), Args = new StringBuilder();
+            public string Id, Type, Name = "";
+            public readonly StringBuilder Args = new StringBuilder();
+
+            public void Merge(DeltaCall item)
+            {
+                // Providers can repeat an identity on every chunk or omit it
+                // after the first. Only the argument bytes belong to the JSON stream.
+                if (!String.IsNullOrEmpty(item.id))
+                {
+                    if (item.id.Length > 256) throw new InvalidDataException("工具调用 ID 过长。");
+                    if (Id != null && Id != item.id) throw new InvalidDataException("同一工具调用的 ID 不一致。");
+                    Id = item.id;
+                }
+                if (!String.IsNullOrEmpty(item.type))
+                {
+                    if (item.type != "function") throw new InvalidDataException("模型返回了不支持的工具调用类型。");
+                    Type = item.type;
+                }
+                var function = item.function;
+                if (function == null) return;
+                if (!String.IsNullOrEmpty(function.name) && function.name != Name)
+                {
+                    if (function.name.Length > 128 - Name.Length) throw new InvalidDataException("工具名称过长。");
+                    Name += function.name;
+                }
+                if (function.arguments == null) return;
+                if (function.arguments.Length > 128000 - Args.Length)
+                    throw new InvalidDataException("模型生成的单次工具参数超过 128000 字符，请拆分任务。");
+                Args.Append(function.arguments);
+            }
         }
         internal sealed class Turn
         {
@@ -91,11 +119,7 @@ namespace DDtop
                             if (index < 0 || index >= 8) throw new InvalidDataException("单轮工具数量超出上限。");
                             PendingCall call;
                             if (!calls.TryGetValue(index, out call)) calls.Add(index, call = new PendingCall());
-                            call.Id.Append(item.id); call.Type.Append(item.type);
-                            if (item.function != null)
-                            { call.Name.Append(item.function.name); call.Args.Append(item.function.arguments); }
-                            if (call.Args.Length > 128000 || call.Name.Length > 128 || call.Id.Length > 256 || call.Type.Length > 32)
-                                throw new InvalidDataException("工具调用参数过长。");
+                            call.Merge(item);
                         }
                     }
                 }
@@ -109,9 +133,9 @@ namespace DDtop
                 if (finish == "length") throw new InvalidDataException("模型输出达到长度限制，请缩小任务后重试。");
                 if (calls.Count == 0 && (finish == "stop" || (ended && finish == null)) && text.Length > 0) return new Call[0];
                 if (finish != "tool_calls" || calls.Count == 0) throw new InvalidDataException("模型回复不完整。");
-                var result = calls.Values.Select(c => new Call { id = c.Id.ToString(), type = c.Type.ToString(),
-                    function = new Function { name = c.Name.ToString(), arguments = c.Args.ToString() } }).ToArray();
-                if (result.Any(c => c.type != "function" || c.id.Length == 0 || c.function.name.Length == 0)
+                var result = calls.Values.Select(c => new Call { id = c.Id, type = c.Type,
+                    function = new Function { name = c.Name, arguments = c.Args.ToString() } }).ToArray();
+                if (result.Any(c => c.type != "function" || String.IsNullOrEmpty(c.id) || c.function.name.Length == 0)
                     || result.Select(c => c.id).Distinct().Count() != result.Length)
                     throw new InvalidDataException("工具调用标识无效。");
                 return result;
